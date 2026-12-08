@@ -1522,7 +1522,7 @@ describe("Pipeline runtime", () => {
     tempDirs.push(dir);
     const db = openTestDatabase(path.join(dir, "niubot.db"));
     const agent = new ReplyAgent("ok");
-    const { im } = createRecordingImStub();
+    const { im, sentCards } = createRecordingImStub();
     im.getMessageThreadId = async () => "omt_callback";
     im.updateCard = async () => {};
     im.deleteMessage = async () => {};
@@ -1557,6 +1557,50 @@ describe("Pipeline runtime", () => {
     await vi.waitFor(() => expect(getPendingThreadCallbacks(db)).toHaveLength(0));
     const task = getThreadTaskByThreadId(db, "c1", "omt_callback");
     expect(task?.status).toBe("waiting_review");
+    // 回调汇总是对任务卡片的回执：应引用 spawn 卡片，而不是凭空发一条消息
+    expect(task?.rootMsgId).toBeTruthy();
+    const callbackCard = sentCards.at(-1);
+    expect(callbackCard?.replyToMsgId).toBe(task?.rootMsgId);
+    expect(callbackCard?.content ?? "").not.toContain("<thread-ca");
+    pipeline.stop();
+  });
+
+  test("merged engine-injected messages do not leak into reply header", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "niubot-pipeline-merged-injected-"));
+    tempDirs.push(dir);
+    const db = openTestDatabase(path.join(dir, "niubot.db"));
+    const agent = new ReplyAgent("汇总");
+    const { im, sentCards } = createRecordingImStub();
+    im.updateCard = async () => {};
+    const pipeline = new Pipeline(
+      db, im, agent, createBotIdentity(), dir, path.join(dir, "niubot.db"), 0, "codex",
+    );
+    await pipeline.start();
+    ensureChat(db, "feishu", "chat-open-id", "p2p", "Admin");
+    ensureUser(db, "feishu", "user-open-id", "admin", "platform");
+
+    (pipeline as any).queue.push({
+      chatId: "c1",
+      scopeKey: "c1",
+      text: '<thread-callback task_id="tt_a">\n子任务「A」已到达 done。\n</thread-callback>',
+      timestamp: Date.now(),
+      triggerKind: "thread_callback",
+      callbackId: "cb_a",
+    });
+    (pipeline as any).queue.push({
+      chatId: "c1",
+      scopeKey: "c1",
+      text: '<thread-callback task_id="tt_b">\n子任务「B」已到达 done。\n</thread-callback>',
+      timestamp: Date.now(),
+      triggerKind: "thread_callback",
+      callbackId: "cb_b",
+    });
+
+    await vi.waitFor(() => expect(sentCards.length).toBeGreaterThan(0));
+    const content = sentCards.at(-1)?.content ?? "";
+    expect(content).toContain("汇总");
+    expect(content).not.toContain("<thread-ca");
+    expect(content).not.toContain("回复 2 条消息");
     pipeline.stop();
   });
 

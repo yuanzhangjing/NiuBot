@@ -814,18 +814,30 @@ export function cancelThreadTaskCallback(db: Database.Database, callbackId: stri
     .run(callbackId);
 }
 
-export function cancelPendingCallbacksForTask(db: Database.Database, taskId: string): void {
+export function cancelPendingCallbacksForTask(db: Database.Database, taskId: string): string[] {
+  const rows = db.prepare(`
+    SELECT id FROM thread_task_callbacks
+    WHERE kind = 'single' AND source_id = ? AND status = 'pending'
+  `).all(taskId) as Array<{ id: string }>;
+  if (rows.length === 0) return [];
   db.prepare(`
     UPDATE thread_task_callbacks SET status = 'cancelled'
     WHERE kind = 'single' AND source_id = ? AND status = 'pending'
   `).run(taskId);
+  return rows.map((row) => row.id);
 }
 
-export function cancelPendingCallbacksForBatch(db: Database.Database, batchId: string): void {
+export function cancelPendingCallbacksForBatch(db: Database.Database, batchId: string): string[] {
+  const rows = db.prepare(`
+    SELECT id FROM thread_task_callbacks
+    WHERE kind = 'batch' AND source_id = ? AND status = 'pending'
+  `).all(batchId) as Array<{ id: string }>;
+  if (rows.length === 0) return [];
   db.prepare(`
     UPDATE thread_task_callbacks SET status = 'cancelled'
     WHERE kind = 'batch' AND source_id = ? AND status = 'pending'
   `).run(batchId);
+  return rows.map((row) => row.id);
 }
 
 /** Atomically create the one batch callback if all spawned tasks converged. */

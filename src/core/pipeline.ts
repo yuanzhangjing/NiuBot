@@ -4341,8 +4341,7 @@ export class Pipeline {
     const explicitPrompt = options.prompt?.trim();
     const prompt = explicitPrompt
       || (task.totalTurnCount === 0 ? task.initialPrompt : (task.latestPrompt || "继续推进当前子任务；完成或需要 Review 时调用 nbt thread report。"));
-    cancelPendingCallbacksForTask(this.db, task.id);
-    if (task.batchId) cancelPendingCallbacksForBatch(this.db, task.batchId);
+    this.cancelThreadCallbacks(task.parentScopeKey, task.id, task.batchId);
     resetThreadTaskPhase(this.db, task.id, explicitPrompt);
     await this.updateThreadTaskCard(task.id);
     this.queue.push({
@@ -4450,6 +4449,8 @@ export class Pipeline {
           deleteSpawningThreadTask(this.db, task.id);
         }
       }
+      for (const task of tasks) this.cancelThreadCallbacks(batch.parentScopeKey, task.id, null);
+      this.cancelThreadCallbacks(batch.parentScopeKey, undefined, batch.id);
       cancelThreadTaskBatch(this.db, options.batchId, options.reason);
       for (const task of tasks) {
         if (task.status !== "spawning") {
@@ -4471,6 +4472,7 @@ export class Pipeline {
       if (key) putIdempotentResponse(this.db, chatId, "cancel", key, task.id, JSON.stringify(response));
       return response;
     }
+    this.cancelThreadCallbacks(task.parentScopeKey, task.id, null);
     cancelThreadTask(this.db, task.id, options.reason);
     this.clearThreadTaskQueue(task);
     await this.updateThreadTaskCard(task.id);
@@ -4627,16 +4629,41 @@ export class Pipeline {
     if (this.queue.isBusy(task.childScopeKey)) this.queue.cancel(task.childScopeKey);
   }
 
+  private threadCallbackAnchor(callback: ThreadTaskCallbackRow): string | undefined {
+    if (callback.kind === "single") {
+      const task = getThreadTaskById(this.db, callback.sourceId);
+      return task?.rootMsgId ?? task?.initReplyMsgId ?? undefined;
+    }
+    const batch = getThreadTaskBatch(this.db, callback.sourceId);
+    if (!batch) return undefined;
+    const task = listPersistedThreadTasks(this.db, batch.parentChatId, { batchId: batch.id })
+      .find((item) => item.rootMsgId);
+    return task?.rootMsgId ?? undefined;
+  }
+
   private enqueueThreadCallback(callback: ThreadTaskCallbackRow): void {
     this.queue.push({
       chatId: callback.parentChatId,
       scopeKey: callback.parentScopeKey,
       text: callback.payload,
+      // 回调汇总是对用户消息的回执：锚定到任务卡片/Thread 启动回复，避免显示内部回调文本
+      replyToMsgId: this.threadCallbackAnchor(callback),
       timestamp: Date.now(),
       triggerKind: callback.kind === "batch" ? "thread_batch_callback" : "thread_callback",
       callbackId: callback.id,
       batchId: callback.kind === "batch" ? callback.sourceId : undefined,
     });
+  }
+
+  /** 取消 pending 回调时，同时清掉已排进队列、尚未消费的回调消息。 */
+  private cancelThreadCallbacks(parentScopeKey: string, taskId?: string, batchId?: string | null): void {
+    const ids = [
+      ...(taskId ? cancelPendingCallbacksForTask(this.db, taskId) : []),
+      ...(batchId ? cancelPendingCallbacksForBatch(this.db, batchId) : []),
+    ];
+    if (ids.length === 0) return;
+    const cancelled = new Set(ids);
+    this.queue.drain(parentScopeKey, (message) => !!message.callbackId && cancelled.has(message.callbackId));
   }
 
   private enqueueThreadContinue(task: ThreadTaskRow): void {
@@ -4668,7 +4695,7 @@ export class Pipeline {
       return;
     }
     if (live.completionNotify === "wake_parent") {
-      cancelPendingCallbacksForTask(this.db, live.id);
+      this.cancelThreadCallbacks(live.parentScopeKey, live.id, live.batchId);
       const callback = createSingleTaskCallback(this.db, live);
       if (callback) this.enqueueThreadCallback(callback);
     }
@@ -4807,8 +4834,7 @@ export class Pipeline {
     setThreadTaskStatus(this.db, task.id, "waiting_review", {
       lastSummary: `用户通过 ${command} 暂停当前回合，等待指令`,
     });
-    cancelPendingCallbacksForTask(this.db, task.id);
-    if (task.batchId) cancelPendingCallbacksForBatch(this.db, task.batchId);
+    this.cancelThreadCallbacks(task.parentScopeKey, task.id, task.batchId);
     void this.updateThreadTaskCard(task.id);
   }
 
@@ -4829,8 +4855,7 @@ export class Pipeline {
       }
     }
     resetThreadTaskPhase(this.db, task.id, message.contentText.trim() || undefined);
-    cancelPendingCallbacksForTask(this.db, task.id);
-    if (task.batchId) cancelPendingCallbacksForBatch(this.db, task.batchId);
+    this.cancelThreadCallbacks(task.parentScopeKey, task.id, task.batchId);
     void this.updateThreadTaskCard(task.id);
   }
 
@@ -7339,11 +7364,15 @@ export class Pipeline {
       let deliveredText = displayText;
       displayText = addLoopTaskQuote(displayText);
       if (isMerged) {
-        const lines = messages.map((m) => {
-          const brief = m.text.length > 10 ? m.text.slice(0, 10) + "…" : m.text;
-          return `• ${brief}`;
-        });
-        displayText = `> 📌 回复 ${messages.length} 条消息：\n${lines.map((l) => `> ${l}`).join("\n")}\n\n${displayText}`;
+        // 只提示真实用户消息；回调/续跑等引擎注入消息不参与引用预览，避免暴露内部标签
+        const userMessages = messages.filter((m) => !m.triggerKind || m.triggerKind === "user");
+        if (userMessages.length > 1) {
+          const lines = userMessages.map((m) => {
+            const brief = m.text.length > 10 ? m.text.slice(0, 10) + "…" : m.text;
+            return `• ${brief}`;
+          });
+          displayText = `> 📌 回复 ${userMessages.length} 条消息：\n${lines.map((l) => `> ${l}`).join("\n")}\n\n${displayText}`;
+        }
       }
 
       if (isCollabTurn) {
