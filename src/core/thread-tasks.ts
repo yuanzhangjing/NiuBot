@@ -33,6 +33,8 @@ export interface ThreadTaskRow {
   threadId: string | null;
   childScopeKey: string | null;
   rootMsgId: string | null;
+  /** 触发 spawn 的用户消息 ID（主线聊天内），回调回执锚定到它 */
+  triggerMsgId: string | null;
   initReplyMsgId: string | null;
   latestMsgId: string | null;
   batchId: string | null;
@@ -98,6 +100,7 @@ export interface CreateThreadTaskInput {
   objective: string;
   initialPrompt: string;
   latestPrompt?: string;
+  triggerMsgId?: string | null;
   spawnIdempotencyKey: string;
   batchId?: string;
   batchTitle?: string;
@@ -137,6 +140,7 @@ const TASK_COLUMNS = `
   thread_id AS threadId,
   child_scope_key AS childScopeKey,
   root_msg_id AS rootMsgId,
+  trigger_msg_id AS triggerMsgId,
   init_reply_msg_id AS initReplyMsgId,
   latest_msg_id AS latestMsgId,
   batch_id AS batchId,
@@ -429,8 +433,8 @@ export function reserveThreadTaskSpawn(
       INSERT INTO thread_tasks
         (id, parent_chat_id, parent_scope_key, chat_platform_id, spawn_idempotency_key,
          batch_id, workspace_task, title, objective, initial_prompt, latest_prompt,
-         status, auto_continue, max_turns, completion_notify, creator_user_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'spawning', ?, ?, ?, ?)
+         trigger_msg_id, status, auto_continue, max_turns, completion_notify, creator_user_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'spawning', ?, ?, ?, ?)
     `).run(
       taskId,
       input.parentChatId,
@@ -443,6 +447,7 @@ export function reserveThreadTaskSpawn(
       input.objective,
       input.initialPrompt,
       input.latestPrompt ?? "",
+      input.triggerMsgId ?? null,
       input.autoContinue === false ? 0 : 1,
       input.maxTurns ?? 15,
       completionNotify,

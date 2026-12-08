@@ -491,6 +491,8 @@ interface ActiveScheduleAgentCommandContext {
   userTurn: boolean;
   triggerKind: import("./queue.js").TriggerKind;
   threadTaskId?: string;
+  /** 本回合用户消息的平台 ID；回调回执锚定到主线聊天里的这条消息 */
+  triggerPlatformMsgId?: string;
   /** 主会话能力令牌：请求必须携带同一令牌才能借用本回合身份 */
   token: string;
 }
@@ -4190,6 +4192,7 @@ export class Pipeline {
       objective,
       initialPrompt,
       spawnIdempotencyKey: idempotencyKey,
+      triggerMsgId: context.triggerPlatformMsgId,
       batchId,
       batchTitle: input.batchTitle ?? title,
       batchExpectedCount,
@@ -4630,15 +4633,15 @@ export class Pipeline {
   }
 
   private threadCallbackAnchor(callback: ThreadTaskCallbackRow): string | undefined {
+    // 回执发到主线聊天并引用用户触发消息；引用任务卡片（Thread 根）会被飞书放进 Thread
     if (callback.kind === "single") {
-      const task = getThreadTaskById(this.db, callback.sourceId);
-      return task?.rootMsgId ?? task?.initReplyMsgId ?? undefined;
+      return getThreadTaskById(this.db, callback.sourceId)?.triggerMsgId ?? undefined;
     }
     const batch = getThreadTaskBatch(this.db, callback.sourceId);
     if (!batch) return undefined;
     const task = listPersistedThreadTasks(this.db, batch.parentChatId, { batchId: batch.id })
-      .find((item) => item.rootMsgId);
-    return task?.rootMsgId ?? undefined;
+      .find((item) => item.triggerMsgId);
+    return task?.triggerMsgId ?? undefined;
   }
 
   private enqueueThreadCallback(callback: ThreadTaskCallbackRow): void {
@@ -7198,6 +7201,7 @@ export class Pipeline {
           userTurn: isLoopTurn || uniqueSenderIds.length === 1,
           triggerKind: lastMsg?.triggerKind ?? "user",
           threadTaskId: lastMsg?.threadTaskId,
+          triggerPlatformMsgId: lastMsg?.platformMsgId,
           token: this.chatScheduleTokens.get(scopeKey) ?? "",
         });
         try {

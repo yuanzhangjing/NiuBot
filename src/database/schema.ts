@@ -1098,6 +1098,18 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 43,
+    description: "Anchor P2P thread callbacks to the triggering mainline user message",
+    up: (db) => {
+      const hasThreadTasks = !!db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'thread_tasks'",
+      ).get();
+      if (hasThreadTasks) {
+        addColumnIfMissing(db, "thread_tasks", "trigger_msg_id", "TEXT");
+      }
+    },
+  },
 ];
 
 const transportMigrations: Migration[] = [

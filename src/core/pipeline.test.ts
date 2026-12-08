@@ -1543,6 +1543,7 @@ describe("Pipeline runtime", () => {
       chatType: "p2p",
       userTurn: true,
       triggerKind: "user",
+      triggerPlatformMsgId: "om-user-spawn",
       token: "tok-callback",
     });
     await pipeline.executeThreadSpawnCommand("c1", {
@@ -1557,10 +1558,10 @@ describe("Pipeline runtime", () => {
     await vi.waitFor(() => expect(getPendingThreadCallbacks(db)).toHaveLength(0));
     const task = getThreadTaskByThreadId(db, "c1", "omt_callback");
     expect(task?.status).toBe("waiting_review");
-    // 回调汇总是对任务卡片的回执：应引用 spawn 卡片，而不是凭空发一条消息
-    expect(task?.rootMsgId).toBeTruthy();
+    // 回调汇总是对用户触发消息的回执：主线聊天内引用用户消息，不引用 Thread 根卡片
+    expect(task?.triggerMsgId).toBe("om-user-spawn");
     const callbackCard = sentCards.at(-1);
-    expect(callbackCard?.replyToMsgId).toBe(task?.rootMsgId);
+    expect(callbackCard?.replyToMsgId).toBe("om-user-spawn");
     expect(callbackCard?.content ?? "").not.toContain("<thread-ca");
     pipeline.stop();
   });
