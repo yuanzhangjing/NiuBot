@@ -1357,6 +1357,87 @@ describe("Pipeline runtime", () => {
     expect(agent.sendMessageCalls[1]).toContain("第二问");
     expect(agent.sendMessageCalls[1]).not.toContain("<quoted");
 
+    const userId = ensureUser(db, "feishu", "user-open-id", "admin", "platform");
+    storeMessage(db, {
+      chatId,
+      senderId: userId,
+      role: "user",
+      contentText: "中间消息",
+      platform: "feishu",
+      platformMsgId: "om-inner",
+      threadId: "omt_p2p",
+      agentSeen: true,
+    });
+    const third = createMessage({
+      contentText: "引用中间消息",
+      platformMsgId: "om-third",
+      parentPlatformMsgId: "om-inner",
+      rootId: "om-root",
+    });
+    await (pipeline as any).handleInbound({
+      inboxId: 3,
+      claimToken: "token",
+      message: third,
+      replayed: false,
+    });
+    await vi.waitFor(() => expect(agent.sendMessageCalls).toHaveLength(3));
+    expect(agent.sendMessageCalls[2]).toContain("<quoted");
+    expect(agent.sendMessageCalls[2]).toContain("中间消息");
+
+    await (pipeline as any).archiveSession("c1", "c1");
+    const fourth = createMessage({
+      contentText: "新会话第一条",
+      platformMsgId: "om-fourth",
+      parentPlatformMsgId: "om-root",
+      rootId: "om-root",
+    });
+    await (pipeline as any).handleInbound({
+      inboxId: 4,
+      claimToken: "token",
+      message: fourth,
+      replayed: false,
+    });
+    await vi.waitFor(() => expect(agent.sendMessageCalls).toHaveLength(4));
+    expect(agent.sendMessageCalls[3]).toContain("<quoted");
+    expect(agent.sendMessageCalls[3]).toContain("线程根消息");
+
+    pipeline.stop();
+  });
+
+  test("does not probe thread_id for normal group replies", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "niubot-pipeline-group-reply-probe-"));
+    tempDirs.push(dir);
+    const db = openTestDatabase(path.join(dir, "niubot.db"));
+    db.prepare(`
+      INSERT INTO chats (id, type, platform, platform_id, chat_mode, group_message_type, chat_mode_fetched_at)
+      VALUES ('c1', 'group', 'feishu', 'oc-group', 'group', 'chat', ?)
+    `).run(Date.now());
+    const agent = new ReplyAgent("ok");
+    const im = createImStub();
+    const probe = vi.fn(async () => "omt_should_not_be_used");
+    im.getMessageThreadId = probe;
+    const pipeline = new Pipeline(
+      db, im, agent, createBotIdentity(), dir, path.join(dir, "niubot.db"), 0, "codex",
+    );
+    await pipeline.start();
+
+    await (pipeline as any).handleInbound({
+      inboxId: 1,
+      claimToken: "token",
+      message: createMessage({
+        chatType: "group",
+        chatPlatformId: "oc-group",
+        botMentioned: true,
+        contentText: "普通群回复",
+        platformMsgId: "om-group-reply",
+        parentPlatformMsgId: "om-parent",
+        rootId: "om-parent",
+      }),
+      replayed: false,
+    });
+    await vi.waitFor(() => expect(agent.sendMessageCalls).toHaveLength(1));
+    expect(probe).not.toHaveBeenCalled();
+
     pipeline.stop();
   });
 

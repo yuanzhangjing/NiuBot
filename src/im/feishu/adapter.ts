@@ -629,6 +629,9 @@ export class FeishuAdapter implements PlatformAdapter {
   async getMessageThreadId(messageId: string, _context?: MessageReadContext): Promise<string | undefined> {
     try {
       const resp = await this.getMessage({ path: { message_id: messageId } });
+      if (resp?.code != null && Number(resp.code) !== 0) {
+        throw new Error(`message.get failed: code=${resp.code} msg=${resp.msg ?? ""}`);
+      }
       const data = resp?.data as any;
       const item = data?.items?.[0] ?? data?.message;
       if (typeof item?.thread_id === "string" && item.thread_id) return item.thread_id;

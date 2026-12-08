@@ -187,6 +187,19 @@ describe("FeishuAdapter", () => {
     expect(errors).toEqual([]);
   });
 
+  test("returns undefined from thread probes on API error envelopes", async () => {
+    const adapter = new FeishuAdapter("app-id", "app-secret");
+    (adapter as any).client = {
+      im: {
+        message: {
+          get: async () => ({ code: 230001, msg: "invalid request", data: undefined }),
+        },
+      },
+    };
+
+    await expect(adapter.getMessageThreadId("message-1", { chatPlatformId: "chat-1" })).resolves.toBeUndefined();
+  });
+
   test("reports degraded card bodies as message read errors", async () => {
     const adapter = new FeishuAdapter("app-id", "app-secret");
     const errors: Array<{ messageId?: string; chatPlatformId?: string }> = [];

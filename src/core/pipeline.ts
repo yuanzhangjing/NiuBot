@@ -2434,13 +2434,15 @@ export class Pipeline {
         groupMessageType: metadata?.groupMessageType,
       });
     }
-    // 飞书 P2P/普通群的话题回复事件可能不带 thread_id；有 parent/root 时回源 message.get 补齐。
-    // 话题群根帖没有 parent/root，仍按 chat_mode 探测。
+    // 飞书 P2P 回复可能不带 thread_id；话题群根帖/回复也可能不带。普通群回复不探测，
+    // 避免每条回复都多一次 message.get。
+    const hasThreadParent = Boolean(
+      delivery.message.parentPlatformMsgId || delivery.message.rootId,
+    );
     const needsThreadProbe = !delivery.message.threadId
       && Boolean(delivery.message.platformMsgId)
       && (
-        Boolean(delivery.message.parentPlatformMsgId)
-        || Boolean(delivery.message.rootId)
+        (delivery.message.chatType === "p2p" && hasThreadParent)
         || (delivery.message.chatType === "group" && shouldIsolate)
       );
     if (needsThreadProbe) {
@@ -2685,6 +2687,7 @@ export class Pipeline {
       chatId, userId,
       scopeKey: scope.scopeKey,
       threadId: scope.threadId,
+      msgThreadId: msg.threadId,
       type: msg.contentType,
       textLength: msg.contentText.length,
       mentions: msg.mentions?.length ?? 0,
@@ -3014,29 +3017,35 @@ export class Pipeline {
 
   /**
    * 飞书话题里的普通跟帖，parent_id 默认等于 root_id，不是用户主动引用根帖。
-   * 根帖已经进入过会话上下文后不再每轮重复注入：
-   * - 话题群按 thread 建 session，直接看 active session；
-   * - P2P/普通群共用 chat 级 session，看该 thread 里是否已有用户消息真正送到过 Agent。
+   * 根帖已经进入过当前会话上下文后不再每轮重复注入：
+   * - 话题群按 thread 建 session；
+   * - P2P/普通群共用 chat 级 session，只看当前 session 里该 thread 是否已有消息真正送到过 Agent。
    */
   private isImplicitThreadRootQuote(msg: NormalizedMessage, chatId: string): boolean {
     if (!msg.threadId || !msg.rootId || msg.parentPlatformMsgId !== msg.rootId) return false;
-    if (this.lookupActiveUserSession(chatId, msg.threadId)) return true;
-    return this.hasSeenUserMessageInThread(chatId, msg.threadId, msg.platformMsgId);
+    const threadSession = this.lookupActiveUserSession(chatId, msg.threadId);
+    if (threadSession) return true;
+    const chatSession = this.lookupActiveUserSession(chatId);
+    if (!chatSession) return false;
+    return this.hasSeenUserMessageInThread(chatId, msg.threadId, chatSession.id, msg.platformMsgId);
   }
 
   private hasSeenUserMessageInThread(
     chatId: string,
     threadId: string,
+    sessionId: string,
     currentPlatformMsgId?: string,
   ): boolean {
     const row = this.db.prepare(`
       SELECT 1 AS ok FROM messages
-      WHERE chat_id = ? AND thread_id = ? AND role = 'user' AND agent_seen = 1
+      WHERE chat_id = ? AND thread_id = ? AND session_key = ?
+        AND role = 'user' AND agent_seen = 1
         AND (? IS NULL OR platform_msg_id IS NULL OR platform_msg_id <> ?)
       LIMIT 1
     `).get(
       chatId,
       threadId,
+      sessionId,
       currentPlatformMsgId ?? null,
       currentPlatformMsgId ?? null,
     );
