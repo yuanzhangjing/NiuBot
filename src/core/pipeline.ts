@@ -2694,7 +2694,7 @@ export class Pipeline {
     // 延迟到真正入队执行前再构建（含 buildReplyQuoted 回源），避免观察者/内置命令/打断词触发旁观 read warning。
     const label = getUserShortLabel(this.db, userId);
     const buildAgentText = (): string => {
-      const replyQuoted = msg.parentPlatformMsgId
+      const replyQuoted = msg.parentPlatformMsgId && !this.isImplicitThreadRootQuote(msg, chatId)
         ? this.buildReplyQuoted(platform, msg.parentPlatformMsgId, msg.chatPlatformId, msg.threadId)
         : "";
       if (msg.contentType === "merge_forward" && msg.children?.length) {
@@ -2999,6 +2999,15 @@ export class Pipeline {
   private isMessageFromBot(platform: string, platformMsgId: string): boolean {
     const msg = getMessageByPlatformId(this.db, platform, platformMsgId);
     return msg?.senderId === this.botUserId;
+  }
+
+  /**
+   * 飞书话题里的普通跟帖，parent_id 默认等于 root_id，不是用户主动引用根帖。
+   * 话题 session 已建立后，根帖已经进入过会话上下文，不再每轮重复注入。
+   */
+  private isImplicitThreadRootQuote(msg: NormalizedMessage, chatId: string): boolean {
+    if (!msg.threadId || !msg.rootId || msg.parentPlatformMsgId !== msg.rootId) return false;
+    return Boolean(this.lookupActiveUserSession(chatId, msg.threadId));
   }
 
   /** 被回复的那条：`<quoted speaker="...">正文</quoted>`，找不到则空。 */

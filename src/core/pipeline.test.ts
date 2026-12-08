@@ -1223,6 +1223,7 @@ describe("Pipeline runtime", () => {
     }));
     await vi.waitFor(() => expect(agent.sendMessageCalls).toHaveLength(2));
     expect(agent.sendMessageCalls[1]).toContain("不 at 的跟帖");
+    expect(agent.sendMessageCalls[1]).not.toContain("<quoted");
 
     const silentBefore = agent.sendMessageCalls.length;
     (pipeline as any).handleMessage(createMessage({
@@ -1236,6 +1237,64 @@ describe("Pipeline runtime", () => {
     }));
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(agent.sendMessageCalls).toHaveLength(silentBefore);
+    pipeline.stop();
+  });
+
+  test("keeps the thread root quote on the first turn, then stops repeating it", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "niubot-pipeline-topic-root-quote-"));
+    tempDirs.push(dir);
+    const db = openTestDatabase(path.join(dir, "niubot.db"));
+    db.prepare(`
+      INSERT INTO chats (id, type, platform, platform_id, chat_mode, group_message_type, chat_mode_fetched_at)
+      VALUES ('c1', 'group', 'feishu', 'oc-group', 'topic', 'thread', ?)
+    `).run(Date.now());
+    const agent = new ReplyAgent("ok");
+    const pipeline = new Pipeline(
+      db, createImStub(), agent, createBotIdentity(), dir, path.join(dir, "niubot.db"), 0, "codex",
+    );
+    await pipeline.start();
+
+    const botUserId = pipeline.getBotUserId();
+    if (!botUserId) throw new Error("test bot user was not initialized");
+    storeMessage(db, {
+      chatId: "c1",
+      senderId: botUserId,
+      role: "assistant",
+      contentText: "根帖内容",
+      platform: "feishu",
+      platformMsgId: "om-root",
+      threadId: "omt_root",
+      agentSeen: true,
+    });
+
+    (pipeline as any).handleMessage(createMessage({
+      chatType: "group",
+      chatPlatformId: "oc-group",
+      botMentioned: true,
+      threadId: "omt_root",
+      rootId: "om-root",
+      parentPlatformMsgId: "om-root",
+      platformMsgId: "om-first",
+      contentText: "@NiuBot 第一问",
+    }));
+    await vi.waitFor(() => expect(agent.sendMessageCalls).toHaveLength(1));
+    expect(agent.sendMessageCalls[0]).toContain("<quoted");
+    expect(agent.sendMessageCalls[0]).toContain("根帖内容");
+
+    (pipeline as any).handleMessage(createMessage({
+      chatType: "group",
+      chatPlatformId: "oc-group",
+      botMentioned: false,
+      threadId: "omt_root",
+      rootId: "om-root",
+      parentPlatformMsgId: "om-root",
+      platformMsgId: "om-second",
+      contentText: "第二问",
+    }));
+    await vi.waitFor(() => expect(agent.sendMessageCalls).toHaveLength(2));
+    expect(agent.sendMessageCalls[1]).toContain("第二问");
+    expect(agent.sendMessageCalls[1]).not.toContain("<quoted");
+
     pipeline.stop();
   });
 

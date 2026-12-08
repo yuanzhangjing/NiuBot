@@ -48,6 +48,7 @@ export interface NormalizedMessage {
   contentType: "text" | "image" | "file" | "audio" | "media" | "post" | "interactive" | "merge_forward" | "mixed";
   mentions?: MentionInfo[];
   botMentioned?: boolean;
+  /** 被回复/引用消息 ID；飞书话题普通跟帖会和 rootId 相同，不代表主动引用。 */
   parentPlatformMsgId?: string;
   /** @deprecated use parentPlatformMsgId */
   replyToPlatformMsgId?: string;
