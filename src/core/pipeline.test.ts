@@ -1298,6 +1298,68 @@ describe("Pipeline runtime", () => {
     pipeline.stop();
   });
 
+  test("probes P2P thread_id and stops repeating the root quote on follow-ups", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "niubot-pipeline-p2p-thread-root-"));
+    tempDirs.push(dir);
+    const db = openTestDatabase(path.join(dir, "niubot.db"));
+    const agent = new ReplyAgent("ok");
+    const im = createImStub();
+    im.getMessageThreadId = async () => "omt_p2p";
+    const pipeline = new Pipeline(
+      db, im, agent, createBotIdentity(), dir, path.join(dir, "niubot.db"), 0, "codex",
+    );
+    await pipeline.start();
+
+    const chatId = ensureChat(db, "feishu", "chat-open-id", "p2p", "Admin");
+    const botUserId = pipeline.getBotUserId();
+    if (!botUserId) throw new Error("test bot user was not initialized");
+    storeMessage(db, {
+      chatId,
+      senderId: botUserId,
+      role: "assistant",
+      contentText: "线程根消息",
+      platform: "feishu",
+      platformMsgId: "om-root",
+      agentSeen: true,
+    });
+
+    const first = createMessage({
+      contentText: "第一问",
+      platformMsgId: "om-first",
+      parentPlatformMsgId: "om-root",
+      rootId: "om-root",
+    });
+    await (pipeline as any).handleInbound({
+      inboxId: 1,
+      claimToken: "token",
+      message: first,
+      replayed: false,
+    });
+    await vi.waitFor(() => expect(agent.sendMessageCalls).toHaveLength(1));
+    expect(first.threadId).toBe("omt_p2p");
+    expect(agent.sendMessageCalls[0]).toContain("<quoted");
+    expect(agent.sendMessageCalls[0]).toContain("线程根消息");
+
+    const second = createMessage({
+      contentText: "第二问",
+      platformMsgId: "om-second",
+      parentPlatformMsgId: "om-root",
+      rootId: "om-root",
+    });
+    await (pipeline as any).handleInbound({
+      inboxId: 2,
+      claimToken: "token",
+      message: second,
+      replayed: false,
+    });
+    await vi.waitFor(() => expect(agent.sendMessageCalls).toHaveLength(2));
+    expect(second.threadId).toBe("omt_p2p");
+    expect(agent.sendMessageCalls[1]).toContain("第二问");
+    expect(agent.sendMessageCalls[1]).not.toContain("<quoted");
+
+    pipeline.stop();
+  });
+
   test("wakes a topic follow-up while the first @ is still buffering", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "niubot-pipeline-topic-followup-buffer-"));
     tempDirs.push(dir);

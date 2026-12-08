@@ -2413,8 +2413,10 @@ export class Pipeline {
 
   /** Standard Transport entrypoint. Platform events are persisted before reaching this method. */
   async handleInbound(delivery: InboundDelivery): Promise<void> {
+    let shouldIsolate = false;
+    let chatId: string | undefined;
     if (delivery.message.chatType === "group") {
-      const chatId = ensureChat(
+      chatId = ensureChat(
         this.db,
         this.botIdentity.platform,
         delivery.message.chatPlatformId,
@@ -2427,28 +2429,37 @@ export class Pipeline {
         if (fetched) updateChatMetadata(this.db, chatId, fetched);
       }
       const metadata = getStoredChatMetadata(this.db, chatId);
-      const shouldIsolate = shouldIsolateChat({
+      shouldIsolate = shouldIsolateChat({
         chatMode: metadata?.chatMode,
         groupMessageType: metadata?.groupMessageType,
       });
-      if (shouldIsolate && !delivery.message.threadId && delivery.message.platformMsgId) {
-        const probed = await this.transport.getMessageThreadId?.(
-          delivery.message.platformMsgId,
-          { chatPlatformId: delivery.message.chatPlatformId },
-        );
-        if (probed) {
-          delivery.message.threadId = probed;
-          this.log.info("topic thread id probed from message.get", {
-            chatId,
-            platformMsgId: delivery.message.platformMsgId,
-            threadId: probed,
-          });
-        } else {
-          this.log.debug("topic thread id probe returned none", {
-            chatId,
-            platformMsgId: delivery.message.platformMsgId,
-          });
-        }
+    }
+    // 飞书 P2P/普通群的话题回复事件可能不带 thread_id；有 parent/root 时回源 message.get 补齐。
+    // 话题群根帖没有 parent/root，仍按 chat_mode 探测。
+    const needsThreadProbe = !delivery.message.threadId
+      && Boolean(delivery.message.platformMsgId)
+      && (
+        Boolean(delivery.message.parentPlatformMsgId)
+        || Boolean(delivery.message.rootId)
+        || (delivery.message.chatType === "group" && shouldIsolate)
+      );
+    if (needsThreadProbe) {
+      const probed = await this.transport.getMessageThreadId?.(
+        delivery.message.platformMsgId!,
+        { chatPlatformId: delivery.message.chatPlatformId },
+      );
+      if (probed) {
+        delivery.message.threadId = probed;
+        this.log.info("thread id probed from message.get", {
+          chatId: chatId ?? delivery.message.chatPlatformId,
+          platformMsgId: delivery.message.platformMsgId,
+          threadId: probed,
+        });
+      } else {
+        this.log.debug("thread id probe returned none", {
+          chatId: chatId ?? delivery.message.chatPlatformId,
+          platformMsgId: delivery.message.platformMsgId,
+        });
       }
     }
     try {
@@ -3003,11 +3014,33 @@ export class Pipeline {
 
   /**
    * 飞书话题里的普通跟帖，parent_id 默认等于 root_id，不是用户主动引用根帖。
-   * 话题 session 已建立后，根帖已经进入过会话上下文，不再每轮重复注入。
+   * 根帖已经进入过会话上下文后不再每轮重复注入：
+   * - 话题群按 thread 建 session，直接看 active session；
+   * - P2P/普通群共用 chat 级 session，看该 thread 里是否已有用户消息真正送到过 Agent。
    */
   private isImplicitThreadRootQuote(msg: NormalizedMessage, chatId: string): boolean {
     if (!msg.threadId || !msg.rootId || msg.parentPlatformMsgId !== msg.rootId) return false;
-    return Boolean(this.lookupActiveUserSession(chatId, msg.threadId));
+    if (this.lookupActiveUserSession(chatId, msg.threadId)) return true;
+    return this.hasSeenUserMessageInThread(chatId, msg.threadId, msg.platformMsgId);
+  }
+
+  private hasSeenUserMessageInThread(
+    chatId: string,
+    threadId: string,
+    currentPlatformMsgId?: string,
+  ): boolean {
+    const row = this.db.prepare(`
+      SELECT 1 AS ok FROM messages
+      WHERE chat_id = ? AND thread_id = ? AND role = 'user' AND agent_seen = 1
+        AND (? IS NULL OR platform_msg_id IS NULL OR platform_msg_id <> ?)
+      LIMIT 1
+    `).get(
+      chatId,
+      threadId,
+      currentPlatformMsgId ?? null,
+      currentPlatformMsgId ?? null,
+    );
+    return Boolean(row);
   }
 
   /** 被回复的那条：`<quoted speaker="...">正文</quoted>`，找不到则空。 */
