@@ -199,6 +199,7 @@ export function handleSend(
           schedule_token: scheduleToken,
           scope_key: currentScope.scopeKey || undefined,
           thread_id: currentScope.threadId || undefined,
+          thread_task_id: process.env["NIUBOT_THREAD_TASK_ID"] || undefined,
         }, 120_000);
         console.log(`File sent: ${absPath}`);
       }
@@ -227,6 +228,7 @@ export function handleSend(
       schedule_token: process.env["NIUBOT_SCHEDULE_TOKEN"],
       scope_key: currentScope.scopeKey || undefined,
       thread_id: currentScope.threadId || undefined,
+      thread_task_id: process.env["NIUBOT_THREAD_TASK_ID"] || undefined,
     }, 30_000)
       .then(() => console.log("Card sent."))
       .catch((err) => {
@@ -250,6 +252,7 @@ export function handleSend(
     schedule_token: process.env["NIUBOT_SCHEDULE_TOKEN"],
     scope_key: currentScope.scopeKey || undefined,
     thread_id: currentScope.threadId || undefined,
+    thread_task_id: process.env["NIUBOT_THREAD_TASK_ID"] || undefined,
   }, 30_000)
     .then(() => console.log("Text message sent."))
     .catch((err) => {

@@ -25,6 +25,8 @@ export interface SessionConfig {
   scopeKey?: string;
   /** 飞书话题 ID（仅隔离话题） */
   threadId?: string;
+  /** P2P thread 子任务 ID（仅子 Thread 内设置） */
+  threadTaskId?: string;
   /** 当前回合的回复锚点；随 Agent 子进程透传给 nbt restart 等跨进程工具 */
   replyToMsgId?: string;
   /** 当前会话类型（传递给 agent 环境变量） */
@@ -120,7 +122,7 @@ export interface AgentBackend {
   createSession(config: SessionConfig): Promise<AgentSession>;
 
   /** 按当前用户消息刷新子进程环境（话题 id 跟着这一句走）。 */
-  refreshSessionEnv?(session: AgentSession, env: { threadId?: string; replyToMsgId?: string; collabTurnToken?: string }): void;
+  refreshSessionEnv?(session: AgentSession, env: { threadId?: string; threadTaskId?: string; replyToMsgId?: string; collabTurnToken?: string }): void;
 
   /** 当前 backend 是否能在 Agent 回合内提交结构化协作动作。 */
   supportsCollabTurns?(): boolean;

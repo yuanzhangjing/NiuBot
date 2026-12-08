@@ -174,6 +174,19 @@ export interface FeishuRunDeps {
  * `nbt feishu <lark-cli 参数...>`：确保 lark-cli 可用、当前 Bot 的身份已就绪，
  * 然后以该身份执行官方 CLI；退出码透传。
  */
+function isFeishuWriteSendCommand(args: string[]): boolean {
+  const first = args[0]?.toLowerCase();
+  const second = args[1]?.toLowerCase();
+  if (first === "im" && (second === "+messages-send" || second === "+messages-reply" || second === "+messages-edit")) {
+    return true;
+  }
+  if (first === "im" && second === "messages"
+    && ["patch", "delete", "forward", "merge_forward"].includes(args[2]?.toLowerCase() ?? "")) {
+    return true;
+  }
+  return false;
+}
+
 export async function handleFeishuRun(
   args: string[],
   env: { botName?: string; botProfilePath?: string; dbPath?: string },
@@ -184,6 +197,11 @@ export async function handleFeishuRun(
   },
   deps: FeishuRunDeps = {},
 ): Promise<void> {
+  if (process.env["NIUBOT_THREAD_TASK_ID"]?.trim() && isFeishuWriteSendCommand(args)) {
+    io.error("Error: sub-thread agents must use nbt send (thread-scoped) instead of nbt feishu write commands.");
+    io.exit(1);
+    return;
+  }
   const load = deps.load ?? loadConfig;
   try {
     const config = load();

@@ -14,6 +14,7 @@ import {
 } from "../platform/ipc.js";
 import type { GoalCommandResult, GoalFinishCommand } from "./goal.js";
 import type { CollabTurnDecision } from "./collab-loop.js";
+import type { ThreadTaskBatchMode, ThreadTaskCompletionNotify, ThreadTaskReportStatus } from "./thread-tasks.js";
 import {
   parseScheduleAgentCommand,
   type ScheduleAgentCommand,
@@ -28,7 +29,7 @@ export interface ApiHandler {
     chatId: string,
     text: string,
     scheduleToken?: string,
-    scope?: { scopeKey?: string; threadId?: string; replyToMsgId?: string },
+    scope?: { scopeKey?: string; threadId?: string; threadTaskId?: string; replyToMsgId?: string },
   ): Promise<void>;
   /** Send card message to a chat */
   sendCard(
@@ -36,14 +37,14 @@ export interface ApiHandler {
     header: string,
     content: string,
     scheduleToken?: string,
-    scope?: { scopeKey?: string; threadId?: string; replyToMsgId?: string },
+    scope?: { scopeKey?: string; threadId?: string; threadTaskId?: string; replyToMsgId?: string },
   ): Promise<void>;
   /** Send file to a chat */
   sendFile(
     chatId: string,
     filePath: string,
     scheduleToken?: string,
-    scope?: { scopeKey?: string; threadId?: string; replyToMsgId?: string },
+    scope?: { scopeKey?: string; threadId?: string; threadTaskId?: string; replyToMsgId?: string },
   ): Promise<void>;
   /** Resolve chat platform_id from short ID or platform ID */
   resolveChatPlatformId(chatIdOrShort: string): string | undefined;
@@ -77,6 +78,42 @@ export interface ApiHandler {
     status?: string,
     scope?: { scopeKey?: string; threadId?: string; replyToMsgId?: string },
   ): Promise<GoalCommandResult>;
+  /** P2P thread subtask commands (mainline spawn/wake, child progress/report, cancel/list). */
+  executeThreadSpawnCommand?(chatId: string, input: {
+    title: string;
+    objective: string;
+    prompt?: string;
+    workspaceTask?: string;
+    batchId?: string;
+    batchExpectedCount?: number;
+    batchTitle?: string;
+    batchMode?: ThreadTaskBatchMode;
+    batchTimeoutMs?: number;
+    completionNotify?: ThreadTaskCompletionNotify;
+    autoContinue?: boolean;
+    maxTurns?: number;
+    idempotencyKey?: string;
+  }, token?: string, scope?: { scopeKey?: string; threadId?: string; threadTaskId?: string }): Promise<{ output: string }>;
+  executeThreadWakeCommand?(chatId: string, ref: string, options: {
+    prompt?: string;
+    autoContinue?: boolean;
+    completionNotify?: ThreadTaskCompletionNotify;
+    batchId?: string;
+    batchExpectedCount?: number;
+    batchMode?: ThreadTaskBatchMode;
+    idempotencyKey?: string;
+  }, token?: string, scope?: { scopeKey?: string; threadId?: string; threadTaskId?: string }): Promise<{ output: string }>;
+  executeThreadProgressCommand?(chatId: string, step: string, status?: string, token?: string, scope?: {
+    scopeKey?: string; threadId?: string; threadTaskId?: string; idempotencyKey?: string;
+  }): Promise<{ output: string }>;
+  executeThreadReportCommand?(chatId: string, status: ThreadTaskReportStatus, summary: string, reviewItems?: string, token?: string, scope?: {
+    scopeKey?: string; threadId?: string; threadTaskId?: string; idempotencyKey?: string;
+  }): Promise<{ output: string }>;
+  executeThreadCancelCommand?(chatId: string, options: {
+    ref?: string; batchId?: string; reason?: string; idempotencyKey?: string;
+  }, token?: string, scope?: { scopeKey?: string; threadId?: string; threadTaskId?: string }): Promise<{ output: string }>;
+  listThreadTasks?(chatId: string, options: { status?: "active" | "waiting_review" | "all"; batchId?: string }): { output: string };
+  getThreadTaskStatus?(chatId: string, ref: string): { output: string };
   /** 重启唤醒：注入主会话任务（nbt restart --wake 完成后调用）。 */
   executeWakeCommand?(
     chatId: string,
@@ -110,8 +147,9 @@ export class ApiServer {
     this.server = http.createServer((req, res) => {
       this.handleRequest(req, res).catch((err) => {
         log.error("api request error", { error: String(err) });
-        res.writeHead(500);
-        res.end(JSON.stringify({ error: String(err) }));
+        const status = Number((err as any)?.statusCode) || 500;
+        res.writeHead(status);
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
       });
     });
 
@@ -165,6 +203,7 @@ export class ApiServer {
       const scope = {
         scopeKey: typeof data.scope_key === "string" ? data.scope_key : undefined,
         threadId: typeof data.thread_id === "string" ? data.thread_id : undefined,
+        threadTaskId: typeof data.thread_task_id === "string" ? data.thread_task_id : undefined,
         replyToMsgId: typeof data.reply_to_msg_id === "string" ? data.reply_to_msg_id : undefined,
       };
       if (cardHeader != null) {
@@ -197,10 +236,133 @@ export class ApiServer {
       await this.handler.sendFile(platformChatId, filePath, scheduleToken, {
         scopeKey: typeof data.scope_key === "string" ? data.scope_key : undefined,
         threadId: typeof data.thread_id === "string" ? data.thread_id : undefined,
+        threadTaskId: typeof data.thread_task_id === "string" ? data.thread_task_id : undefined,
         replyToMsgId: typeof data.reply_to_msg_id === "string" ? data.reply_to_msg_id : undefined,
       });
       res.writeHead(200);
       res.end(JSON.stringify({ status: "ok" }));
+    } else if (url === "/thread/spawn" && req.method === "POST") {
+      await runThreadRoute(res, async () => {
+        if (!this.handler.executeThreadSpawnCommand) {
+          throw Object.assign(new Error("Thread spawn API unavailable"), { statusCode: 503 });
+        }
+        const chatId = data.chat_id;
+        if (typeof chatId !== "string" || !data.title || !data.objective) {
+          throw Object.assign(new Error("Missing chat_id/title/objective"), { statusCode: 400 });
+        }
+        return this.handler.executeThreadSpawnCommand(chatId, {
+          title: String(data.title),
+          objective: String(data.objective),
+          prompt: typeof data.prompt === "string" ? data.prompt : undefined,
+          workspaceTask: typeof data.workspace_task === "string" ? data.workspace_task : undefined,
+          batchId: typeof data.batch_id === "string" ? data.batch_id : undefined,
+          batchExpectedCount: data.batch_expected != null ? Number(data.batch_expected) : undefined,
+          batchTitle: typeof data.batch_title === "string" ? data.batch_title : undefined,
+          batchMode: data.batch_mode === "card_only" ? "card_only" : data.batch_mode === "wake_on_all_done" ? "wake_on_all_done" : undefined,
+          batchTimeoutMs: data.batch_timeout_ms != null ? Number(data.batch_timeout_ms) : undefined,
+          completionNotify: data.notify === "wake_parent" ? "wake_parent" : data.notify === "card_only" ? "card_only" : undefined,
+          autoContinue: data.auto_continue !== false && data.auto_continue !== "false",
+          maxTurns: data.max_turns != null ? Number(data.max_turns) : undefined,
+          idempotencyKey: typeof data.idempotency_key === "string" ? data.idempotency_key : undefined,
+        }, data.schedule_token, threadScope(data));
+      });
+    } else if (url === "/thread/wake" && req.method === "POST") {
+      await runThreadRoute(res, async () => {
+        if (!this.handler.executeThreadWakeCommand) {
+          throw Object.assign(new Error("Thread wake API unavailable"), { statusCode: 503 });
+        }
+        const chatId = data.chat_id;
+        const ref = data.ref;
+        if (typeof chatId !== "string" || typeof ref !== "string" || !ref.trim()) {
+          throw Object.assign(new Error("Missing chat_id/ref"), { statusCode: 400 });
+        }
+        return this.handler.executeThreadWakeCommand(chatId, ref.trim(), {
+          prompt: typeof data.prompt === "string" ? data.prompt : undefined,
+          autoContinue: data.auto_continue !== false && data.auto_continue !== "false",
+          completionNotify: data.notify === "wake_parent" ? "wake_parent" : data.notify === "card_only" ? "card_only" : undefined,
+          batchId: typeof data.batch_id === "string" ? data.batch_id : undefined,
+          batchExpectedCount: data.batch_expected != null ? Number(data.batch_expected) : undefined,
+          batchMode: data.batch_mode === "card_only" ? "card_only" : data.batch_mode === "wake_on_all_done" ? "wake_on_all_done" : undefined,
+          idempotencyKey: typeof data.idempotency_key === "string" ? data.idempotency_key : undefined,
+        }, data.schedule_token, threadScope(data));
+      });
+    } else if (url === "/thread/progress" && req.method === "POST") {
+      await runThreadRoute(res, async () => {
+        if (!this.handler.executeThreadProgressCommand) {
+          throw Object.assign(new Error("Thread progress API unavailable"), { statusCode: 503 });
+        }
+        if (typeof data.chat_id !== "string" || typeof data.step !== "string" || !data.step.trim()) {
+          throw Object.assign(new Error("Missing chat_id/step"), { statusCode: 400 });
+        }
+        return this.handler.executeThreadProgressCommand(
+          data.chat_id,
+          data.step,
+          typeof data.status === "string" ? data.status : undefined,
+          data.schedule_token,
+          { ...threadScope(data), idempotencyKey: typeof data.idempotency_key === "string" ? data.idempotency_key : undefined },
+        );
+      });
+    } else if (url === "/thread/report" && req.method === "POST") {
+      await runThreadRoute(res, async () => {
+        if (!this.handler.executeThreadReportCommand) {
+          throw Object.assign(new Error("Thread report API unavailable"), { statusCode: 503 });
+        }
+        const status = data.status;
+        if (typeof data.chat_id !== "string" || typeof status !== "string"
+          || !["waiting_review", "done", "blocked"].includes(status)
+          || typeof data.summary !== "string" || !data.summary.trim()) {
+          throw Object.assign(new Error("Missing chat_id/status/summary"), { statusCode: 400 });
+        }
+        return this.handler.executeThreadReportCommand(
+          data.chat_id,
+          status as ThreadTaskReportStatus,
+          data.summary,
+          typeof data.review_items === "string" ? data.review_items : undefined,
+          data.schedule_token,
+          { ...threadScope(data), idempotencyKey: typeof data.idempotency_key === "string" ? data.idempotency_key : undefined },
+        );
+      });
+    } else if (url === "/thread/cancel" && req.method === "POST") {
+      await runThreadRoute(res, async () => {
+        if (!this.handler.executeThreadCancelCommand) {
+          throw Object.assign(new Error("Thread cancel API unavailable"), { statusCode: 503 });
+        }
+        if (typeof data.chat_id !== "string") {
+          throw Object.assign(new Error("Missing chat_id"), { statusCode: 400 });
+        }
+        return this.handler.executeThreadCancelCommand(data.chat_id, {
+          ref: typeof data.ref === "string" ? data.ref : undefined,
+          batchId: typeof data.batch_id === "string" ? data.batch_id : undefined,
+          reason: typeof data.reason === "string" ? data.reason : undefined,
+          idempotencyKey: typeof data.idempotency_key === "string" ? data.idempotency_key : undefined,
+        }, data.schedule_token, threadScope(data));
+      });
+    } else if (url === "/thread/list" && req.method === "POST") {
+      await runThreadRoute(res, async () => {
+        if (!this.handler.listThreadTasks) {
+          throw Object.assign(new Error("Thread list API unavailable"), { statusCode: 503 });
+        }
+        if (typeof data.chat_id !== "string") {
+          throw Object.assign(new Error("Missing chat_id"), { statusCode: 400 });
+        }
+        const status = data.status === "active" || data.status === "waiting_review" || data.status === "all"
+          ? data.status
+          : "active";
+        return this.handler.listThreadTasks(data.chat_id, {
+          status,
+          batchId: typeof data.batch_id === "string" ? data.batch_id : undefined,
+        });
+      });
+    } else if (url === "/thread/status" && req.method === "POST") {
+      await runThreadRoute(res, async () => {
+        if (!this.handler.getThreadTaskStatus) {
+          throw Object.assign(new Error("Thread status API unavailable"), { statusCode: 503 });
+        }
+        if (typeof data.chat_id !== "string" || typeof data.ref !== "string") {
+          throw Object.assign(new Error("Missing chat_id/ref"), { statusCode: 400 });
+        }
+        return this.handler.getThreadTaskStatus(data.chat_id, data.ref);
+      });
     } else if (url === "/schedule" && req.method === "POST") {
       if (!this.handler.executeScheduleCommand) {
         res.writeHead(503);
@@ -381,6 +543,29 @@ export class ApiServer {
       res.writeHead(404);
       res.end(JSON.stringify({ error: "Not found" }));
     }
+  }
+}
+
+function threadScope(data: any): { scopeKey?: string; threadId?: string; threadTaskId?: string } {
+  return {
+    scopeKey: typeof data.scope_key === "string" ? data.scope_key : undefined,
+    threadId: typeof data.thread_id === "string" ? data.thread_id : undefined,
+    threadTaskId: typeof data.thread_task_id === "string" ? data.thread_task_id : undefined,
+  };
+}
+
+async function runThreadRoute(
+  res: http.ServerResponse,
+  fn: () => Promise<{ output: string }> | { output: string },
+): Promise<void> {
+  try {
+    const result = await fn();
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(result));
+  } catch (error) {
+    const status = Number((error as any)?.statusCode) || 400;
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }));
   }
 }
 

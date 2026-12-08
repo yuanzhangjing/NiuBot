@@ -50,6 +50,56 @@ describe("session scope", () => {
     }
   });
 
+  test("isolates P2P threads but keeps plain P2P replies on the main scope", () => {
+    const threadScope = resolveSessionScope({
+      chatId: "c1",
+      platformChatId: "oc-p2p",
+      chatType: "p2p",
+      threadId: "omt_p2p",
+    });
+    expect(threadScope).toMatchObject({
+      chatId: "c1",
+      scopeKey: "c1#omt_p2p",
+      threadId: "omt_p2p",
+      isolated: true,
+      strict: true,
+    });
+
+    const mainScope = resolveSessionScope({
+      chatId: "c1",
+      platformChatId: "oc-p2p",
+      chatType: "p2p",
+    });
+    expect(mainScope).toMatchObject({
+      scopeKey: "c1",
+      threadId: undefined,
+      isolated: false,
+      strict: false,
+    });
+  });
+
+  test("kill switch disables P2P thread isolation only", () => {
+    const old = process.env.NIUBOT_P2P_THREAD_ISOLATION;
+    process.env.NIUBOT_P2P_THREAD_ISOLATION = "0";
+    try {
+      const scope = resolveSessionScope({
+        chatId: "c1",
+        platformChatId: "oc-p2p",
+        chatType: "p2p",
+        threadId: "omt_p2p",
+      });
+      expect(scope).toMatchObject({
+        scopeKey: "c1",
+        threadId: undefined,
+        isolated: false,
+        strict: false,
+      });
+    } finally {
+      if (old === undefined) delete process.env.NIUBOT_P2P_THREAD_ISOLATION;
+      else process.env.NIUBOT_P2P_THREAD_ISOLATION = old;
+    }
+  });
+
   test("resolves scope key without using thread_id when chat mode is unknown", () => {
     const scope = resolveSessionScope({
       chatId: "c5",

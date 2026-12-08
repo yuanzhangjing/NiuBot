@@ -268,12 +268,13 @@ export abstract class CliAgentBackend<S extends BaseCliSession = BaseCliSession>
     return true;
   }
 
-  refreshSessionEnv(session: AgentSession, env: { threadId?: string; replyToMsgId?: string; collabTurnToken?: string }): void {
+  refreshSessionEnv(session: AgentSession, env: { threadId?: string; threadTaskId?: string; replyToMsgId?: string; collabTurnToken?: string }): void {
     const current = this.sessions.get(session.id);
     if (!current) return;
     current.extraEnv = {
       ...current.extraEnv,
       NIUBOT_THREAD_ID: env.threadId ?? "",
+      NIUBOT_THREAD_TASK_ID: env.threadTaskId ?? "",
       NIUBOT_WAKE_REPLY_TO: env.threadId && env.replyToMsgId ? env.replyToMsgId : "",
       NIUBOT_COLLAB_TOKEN: env.collabTurnToken ?? "",
     };
@@ -1057,6 +1058,7 @@ export function buildNiubotEnv(config: SessionConfig): Record<string, string> {
   if (config.scopeKey) env["NIUBOT_SCOPE_KEY"] = config.scopeKey;
   // 显式覆盖父进程残留：私聊没有话题 id，空字符串才能盖掉引擎里漏进来的旧值。
   env["NIUBOT_THREAD_ID"] = config.threadId ?? "";
+  env["NIUBOT_THREAD_TASK_ID"] = config.threadTaskId ?? "";
   // 只有隔离话题才把回复锚点交给 nbt restart。私聊带上会被飞书收成「回复话题」。
   env["NIUBOT_WAKE_REPLY_TO"] = config.replyToMsgId && config.threadId ? config.replyToMsgId : "";
   if (config.chatType) env["NIUBOT_CHAT_TYPE"] = config.chatType;

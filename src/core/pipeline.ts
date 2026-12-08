@@ -31,9 +31,60 @@ import {
   resolveSessionScope,
   shouldIsolateChat,
   shouldStrictTopicReply,
+  isP2PThreadIsolationEnabled,
   CHAT_MODE_TTL_MS,
   type SessionScope,
 } from "./session-scope.js";
+import {
+  setThreadTaskBatch,
+  buildThreadTaskRulesPrompt,
+  buildThreadTaskStatePrompt,
+  cancelPendingCallbacksForBatch,
+  cancelPendingCallbacksForTask,
+  cancelThreadTask,
+  cancelThreadTaskBatch,
+  cleanupThreadIdempotency,
+  clearThreadTaskActiveRun,
+  completeThreadTaskSpawn,
+  createSingleTaskCallback,
+  createThreadId,
+  deleteSpawningThreadTask,
+  ensureThreadTaskBatch,
+  failThreadTaskSpawn,
+  getExpiredOpenBatches,
+  getIdempotentResponse,
+  getPendingThreadCallbacks,
+  getThreadTaskBatch,
+  getThreadTaskById,
+  getThreadTaskByScope,
+  getThreadTaskByThreadId,
+  listSpawningThreadTasks,
+  listThreadTasks as listPersistedThreadTasks,
+  markThreadTaskCallbackDelivered,
+  normalizeWorkspaceTaskName,
+  putIdempotentResponse,
+  recordThreadTaskFailure,
+  recordThreadTaskProgress,
+  recordThreadTaskReport,
+  recoverThreadTasks,
+  reserveThreadTaskSpawn,
+  resetThreadTaskPhase,
+  resolveThreadTaskRef,
+  resolveWorkspaceTaskPath,
+  setThreadTaskStatus,
+  startThreadTaskTurn,
+  threadTaskStatusLabel,
+  threadTaskUrl,
+  tryCreateThreadBatchCallback,
+  updateThreadTaskLatestMessage,
+  updateThreadTaskSpawnHandles,
+  type CreateThreadTaskInput,
+  type ThreadTaskBatchMode,
+  type ThreadTaskCallbackRow,
+  type ThreadTaskCompletionNotify,
+  type ThreadTaskReportStatus,
+  type ThreadTaskRow,
+} from "./thread-tasks.js";
 import {
   ensureUser, ensureChat, storeMessage, updateChatName,
   getUserShortLabel, getChatShortLabel, getMessageByPlatformId, updateMessageContent, updateMessagePlatformId,
@@ -438,6 +489,8 @@ interface ActiveScheduleAgentCommandContext {
   userId: string;
   chatType: "p2p" | "group";
   userTurn: boolean;
+  triggerKind: import("./queue.js").TriggerKind;
+  threadTaskId?: string;
   /** 主会话能力令牌：请求必须携带同一令牌才能借用本回合身份 */
   token: string;
 }
@@ -553,6 +606,7 @@ export class Pipeline {
 
   /** Watchdog 定时器 */
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private threadTaskTimer: ReturnType<typeof setInterval> | null = null;
 
   /** 已发送 compact 通知的 session（避免重复通知） */
   private compactNotifiedSessions = new Set<string>();
@@ -726,6 +780,23 @@ export class Pipeline {
     // 启动 watchdog 定时器
     this.watchdogTimer = setInterval(() => this.runIdleWatchdogSafely(), AGENT_WATCHDOG_INTERVAL_MS);
 
+    for (const spawn of listSpawningThreadTasks(this.db)) {
+      await this.cleanupThreadTaskArtifacts(spawn);
+      deleteSpawningThreadTask(this.db, spawn.id);
+    }
+    const recoveredThreadTasks = recoverThreadTasks(this.db, isP2PThreadIsolationEnabled());
+    cleanupThreadIdempotency(this.db);
+    this.replayPendingThreadCallbacks();
+    this.threadTaskTimer = setInterval(() => {
+      void this.runThreadTaskMaintenance().catch((error) => {
+        this.log.warn("thread task maintenance failed", { error: String(error) });
+      });
+    }, 30_000);
+    this.threadTaskTimer.unref?.();
+    if (recoveredThreadTasks > 0) {
+      this.log.info("thread tasks recovered as blocked after restart", { count: recoveredThreadTasks });
+    }
+
     this.runStartupPlatformProbes();
 
     this.log.info("pipeline started", {
@@ -782,6 +853,10 @@ export class Pipeline {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;
     }
+    if (this.threadTaskTimer) {
+      clearInterval(this.threadTaskTimer);
+      this.threadTaskTimer = null;
+    }
     this.queue.stop();
     this.log.info("pipeline stopped");
   }
@@ -791,6 +866,10 @@ export class Pipeline {
     if (this.watchdogTimer) {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;
+    }
+    if (this.threadTaskTimer) {
+      clearInterval(this.threadTaskTimer);
+      this.threadTaskTimer = null;
     }
     for (const [chatId, session] of this.chatSessions) {
       try {
@@ -1120,15 +1199,19 @@ export class Pipeline {
     platformChatId: string,
     text: string,
     scheduleToken?: string,
-    scope?: { scopeKey?: string; threadId?: string; replyToMsgId?: string },
+    scope?: { scopeKey?: string; threadId?: string; threadTaskId?: string; replyToMsgId?: string },
   ): Promise<void> {
     const scopeKey = this.resolveOutboundScopeKey(platformChatId, scheduleToken, scope?.scopeKey);
+    this.assertThreadScopeTarget(scopeKey, scope?.threadTaskId);
     const chatId = parseScopeKey(scopeKey).chatId;
     const threadId = parseScopeKey(scopeKey).threadId ?? scope?.threadId;
-    const inThread = this.userSpokeInThread(chatId, threadId);
+    const stayInThread = this.mustStayInThread(chatId, threadId);
     const replyToMsgId = scope?.replyToMsgId
       ?? this.currentTurnReplyTarget(platformChatId, scheduleToken, scopeKey)
-      ?? (inThread && threadId ? this.latestThreadPlatformMsgId(chatId, threadId) : undefined);
+      ?? (stayInThread && threadId ? this.latestThreadPlatformMsgId(chatId, threadId) : undefined);
+    if (stayInThread && !replyToMsgId) {
+      throw new Error("No reply anchor available in thread; create fallback is disabled");
+    }
     const prepared = this.prepareOutboundText(platformChatId, text, scopeKey);
     const platformMsgId = await this.sendPreferringReply(
       platformChatId,
@@ -1137,17 +1220,19 @@ export class Pipeline {
         platformChatId,
         prepared.text,
         replyToMsgId,
-        { replyInThread: inThread },
+        { replyInThread: stayInThread },
       ),
       () => this.transport.sendText(platformChatId, prepared.text),
       replyToMsgId,
-      { allowChatFallback: !this.isStrictTopicChat(chatId), replyInThread: inThread },
+      { allowChatFallback: !stayInThread, replyInThread: stayInThread },
     );
     const chatRow = this.db.prepare("SELECT id FROM chats WHERE platform_id = ?")
       .get(platformChatId) as { id: string } | undefined;
     if (chatRow) {
       this.storeBotResponse(chatRow.id, prepared.historyText, platformMsgId, "text", threadId);
     }
+    const threadTask = threadId ? getThreadTaskByScope(this.db, scopeKey) : undefined;
+    if (threadTask && platformMsgId) updateThreadTaskLatestMessage(this.db, threadTask.id, platformMsgId);
   }
 
   /** 通过 IPC 发送卡片到指定 chat */
@@ -1156,15 +1241,19 @@ export class Pipeline {
     header: string,
     content: string,
     scheduleToken?: string,
-    scope?: { scopeKey?: string; threadId?: string; replyToMsgId?: string },
+    scope?: { scopeKey?: string; threadId?: string; threadTaskId?: string; replyToMsgId?: string },
   ): Promise<void> {
     const scopeKey = this.resolveOutboundScopeKey(platformChatId, scheduleToken, scope?.scopeKey);
+    this.assertThreadScopeTarget(scopeKey, scope?.threadTaskId);
     const chatId = parseScopeKey(scopeKey).chatId;
     const threadId = parseScopeKey(scopeKey).threadId ?? scope?.threadId;
-    const inThread = this.userSpokeInThread(chatId, threadId);
+    const stayInThread = this.mustStayInThread(chatId, threadId);
     const replyToMsgId = scope?.replyToMsgId
       ?? this.currentTurnReplyTarget(platformChatId, scheduleToken, scopeKey)
-      ?? (inThread && threadId ? this.latestThreadPlatformMsgId(chatId, threadId) : undefined);
+      ?? (stayInThread && threadId ? this.latestThreadPlatformMsgId(chatId, threadId) : undefined);
+    if (stayInThread && !replyToMsgId) {
+      throw new Error("No reply anchor available in thread; create fallback is disabled");
+    }
     const prepared = this.prepareOutboundText(platformChatId, content, scopeKey);
     const platformMsgId = await this.sendCardKeepingAt(
       platformChatId,
@@ -1173,13 +1262,15 @@ export class Pipeline {
       prepared.text,
       replyToMsgId,
       true,
-      { allowChatFallback: !this.isStrictTopicChat(chatId), replyInThread: inThread },
+      { allowChatFallback: !stayInThread, replyInThread: stayInThread },
     );
     const chatRow = this.db.prepare("SELECT id FROM chats WHERE platform_id = ?")
       .get(platformChatId) as { id: string } | undefined;
     if (chatRow) {
       this.storeBotResponse(chatRow.id, prepared.historyText, platformMsgId, "text", threadId);
     }
+    const threadTask = threadId ? getThreadTaskByScope(this.db, scopeKey) : undefined;
+    if (threadTask && platformMsgId) updateThreadTaskLatestMessage(this.db, threadTask.id, platformMsgId);
   }
 
   /** 卡片失败时，完整飞书 at 改走文本，避免对方 Bot 收不到。 */
@@ -2083,10 +2174,11 @@ export class Pipeline {
     msgId?: string,
     threadId?: string,
   ): Promise<string> {
-    const inThread = this.userSpokeInThread(chatId, threadId);
-    if (inThread && this.isStrictTopicChat(chatId) && !msgId) {
+    const stayInThread = this.mustStayInThread(chatId, threadId);
+    const anchor = msgId ?? (stayInThread && threadId ? this.latestThreadPlatformMsgId(chatId, threadId) : undefined);
+    if (stayInThread && !anchor) {
       const error = new Error("No reply anchor available; create fallback is disabled");
-      this.log.warn("strict topic card skipped without reply anchor", {
+      this.log.warn("thread card skipped without reply anchor", {
         chatId,
         platformChatId,
         header,
@@ -2098,8 +2190,8 @@ export class Pipeline {
       header,
       content,
       undefined,
-      msgId,
-      { replyInThread: inThread },
+      anchor,
+      { replyInThread: stayInThread },
     );
   }
 
@@ -2126,15 +2218,19 @@ export class Pipeline {
     platformChatId: string,
     filePath: string,
     scheduleToken?: string,
-    scope?: { scopeKey?: string; threadId?: string; replyToMsgId?: string },
+    scope?: { scopeKey?: string; threadId?: string; threadTaskId?: string; replyToMsgId?: string },
   ): Promise<void> {
     const scopeKey = this.resolveOutboundScopeKey(platformChatId, scheduleToken, scope?.scopeKey);
+    this.assertThreadScopeTarget(scopeKey, scope?.threadTaskId);
     const chatId = parseScopeKey(scopeKey).chatId;
     const threadId = parseScopeKey(scopeKey).threadId ?? scope?.threadId;
-    const inThread = this.userSpokeInThread(chatId, threadId);
+    const stayInThread = this.mustStayInThread(chatId, threadId);
     const replyToMsgId = scope?.replyToMsgId
       ?? this.currentTurnReplyTarget(platformChatId, scheduleToken, scopeKey)
-      ?? (inThread && threadId ? this.latestThreadPlatformMsgId(chatId, threadId) : undefined);
+      ?? (stayInThread && threadId ? this.latestThreadPlatformMsgId(chatId, threadId) : undefined);
+    if (stayInThread && !replyToMsgId) {
+      throw new Error("No reply anchor available in thread; create fallback is disabled");
+    }
     const platformMsgId = await this.sendPreferringReply(
       platformChatId,
       "sendFileToChat",
@@ -2142,17 +2238,19 @@ export class Pipeline {
         platformChatId,
         filePath,
         undefined,
-        { replyToMsgId, replyInThread: inThread },
+        { replyToMsgId, replyInThread: stayInThread },
       ),
       () => this.transport.sendFile(platformChatId, filePath),
       replyToMsgId,
-      { allowChatFallback: !this.isStrictTopicChat(chatId), replyInThread: inThread },
+      { allowChatFallback: !stayInThread, replyInThread: stayInThread },
     );
     const chatRow = this.db.prepare("SELECT id FROM chats WHERE platform_id = ?")
       .get(platformChatId) as { id: string } | undefined;
     if (chatRow) {
       this.storeBotResponse(chatRow.id, `[文件] ${filePath}`, platformMsgId, "file", threadId);
     }
+    const threadTask = threadId ? getThreadTaskByScope(this.db, scopeKey) : undefined;
+    if (threadTask && platformMsgId) updateThreadTaskLatestMessage(this.db, threadTask.id, platformMsgId);
   }
 
   private markQueuedMessage(chatPlatformId: string, msgId?: string): void {
@@ -2349,6 +2447,22 @@ export class Pipeline {
     });
   }
 
+  /** 只要归属具体 threadId，出站就必须留在 Thread 内，禁止回落主时间线。 */
+  private mustStayInThread(chatId: string, threadId?: string): boolean {
+    return Boolean(threadId) || this.isStrictTopicChat(chatId);
+  }
+
+  /** 子 Thread 进程只能向自己的 child scope 发送，不能借 nbt send 直发主线/其他会话。 */
+  private assertThreadScopeTarget(scopeKey: string, threadTaskId?: string): void {
+    if (!threadTaskId) return;
+    const task = getThreadTaskById(this.db, threadTaskId);
+    if (!task || task.childScopeKey !== scopeKey) {
+      const error = new Error("sub-thread cannot post directly to another scope; reply in thread or use nbt thread report");
+      (error as any).statusCode = 403;
+      throw error;
+    }
+  }
+
   private isIsolatedTopicChat(chatId: string): boolean {
     const metadata = getStoredChatMetadata(this.db, chatId) ?? {};
     return shouldIsolateChat({
@@ -2434,17 +2548,12 @@ export class Pipeline {
         groupMessageType: metadata?.groupMessageType,
       });
     }
-    // 飞书 P2P 回复可能不带 thread_id；话题群根帖/回复也可能不带。普通群回复不探测，
-    // 避免每条回复都多一次 message.get。
-    const hasThreadParent = Boolean(
-      delivery.message.parentPlatformMsgId || delivery.message.rootId,
-    );
+    // 单聊折叠 Thread 路由只信飞书入站事件自带的 thread_id，绝不做 P2P 回源探针。
+    // 话题群根帖/回复可能不带 thread_id，仍按 chat_mode 探测。
     const needsThreadProbe = !delivery.message.threadId
       && Boolean(delivery.message.platformMsgId)
-      && (
-        (delivery.message.chatType === "p2p" && hasThreadParent)
-        || (delivery.message.chatType === "group" && shouldIsolate)
-      );
+      && delivery.message.chatType === "group"
+      && shouldIsolate;
     if (needsThreadProbe) {
       const probed = await this.transport.getMessageThreadId?.(
         delivery.message.platformMsgId!,
@@ -2776,6 +2885,7 @@ export class Pipeline {
     if (this.isBuiltinCommand(commandText, userId)) {
       persistIncomingMessage("processing");
       this.emitInboundWarnings(msg, scope, recoveredMessageId);
+      this.handleThreadCommandSideEffects(scope, commandText);
       this.handleBuiltinCommand(
         commandText,
         userId,
@@ -2824,6 +2934,12 @@ export class Pipeline {
         });
       }
       return;
+    }
+
+    this.maybeResumeThreadTaskOnUserMessage(scope, msg, commandText);
+    if (scope.threadId && msg.platformMsgId) {
+      const task = getThreadTaskByThreadId(this.db, chatId, scope.threadId);
+      if (task) updateThreadTaskLatestMessage(this.db, task.id, msg.platformMsgId);
     }
 
     const enqueueAfterCollabPreparation = (collabPreparation: CollabPreparation): void => {
@@ -3596,17 +3712,18 @@ export class Pipeline {
     threadId?: string,
     replyInThread = false,
   ): void {
-    const inThread = replyInThread || this.userSpokeInThread(chatId, threadId);
-    if (!msgId && inThread && this.isStrictTopicChat(chatId)) {
-      this.log.warn("strict topic reply skipped without reply anchor", {
+    const stayInThread = replyInThread || this.mustStayInThread(chatId, threadId);
+    const anchor = msgId ?? (stayInThread && threadId ? this.latestThreadPlatformMsgId(chatId, threadId) : undefined);
+    if (stayInThread && !anchor) {
+      this.log.warn("thread reply skipped without reply anchor", {
         chatId,
         platformChatId,
         text,
       });
       return;
     }
-    const sendPromise = msgId
-      ? this.transport.sendReply(platformChatId, text, msgId, { replyInThread: inThread })
+    const sendPromise = anchor
+      ? this.transport.sendReply(platformChatId, text, anchor, { replyInThread: stayInThread })
       : this.transport.sendText(platformChatId, text);
     sendPromise.then((pmid) => {
       this.storeBotResponse(chatId, text, pmid, "text", threadId);
@@ -4002,6 +4119,721 @@ export class Pipeline {
     return { output: "wake queued" };
   }
 
+  // ── P2P Thread subtasks ─────────────────────────────────────────────
+
+  /**
+   * 单聊折叠 Thread 子任务的引擎侧命令。
+   * 所有写命令都必须来自当前活动的 Agent 回合；spawn/wake 还必须是用户回合。
+   */
+  async executeThreadSpawnCommand(
+    chatId: string,
+    input: {
+      title: string;
+      objective: string;
+      prompt?: string;
+      workspaceTask?: string;
+      batchId?: string;
+      batchExpectedCount?: number;
+      batchTitle?: string;
+      batchMode?: ThreadTaskBatchMode;
+      batchTimeoutMs?: number;
+      completionNotify?: ThreadTaskCompletionNotify;
+      autoContinue?: boolean;
+      maxTurns?: number;
+      idempotencyKey?: string;
+    },
+    token?: string,
+    scope?: { scopeKey?: string; threadId?: string; threadTaskId?: string },
+  ): Promise<{ output: string }> {
+    const scopeKey = scope?.scopeKey ?? chatId;
+    if (scope?.threadId || scope?.threadTaskId) {
+      throw new Error("nbt thread spawn 只能在单聊主线调用");
+    }
+    if (!isP2PThreadIsolationEnabled()) {
+      throw new Error("P2P thread subtasks are disabled by NIUBOT_P2P_THREAD_ISOLATION=0");
+    }
+    const { context, activeRun } = this.requireActiveThreadTurn(scopeKey, token);
+    if (context.triggerKind !== "user" || !context.userId || getUserIsBot(this.db, context.userId)) {
+      throw new Error("nbt thread spawn 只能由用户回合触发");
+    }
+    const chatRow = this.db.prepare("SELECT type FROM chats WHERE id = ?").get(chatId) as { type: string } | undefined;
+    if (!chatRow || chatRow.type !== "p2p") {
+      throw new Error("nbt thread spawn 仅支持单聊");
+    }
+    const platformChatId = this.getPlatformChatId(chatId);
+    if (!platformChatId) throw new Error("找不到单聊平台 ID");
+
+    const title = input.title?.trim();
+    const objective = input.objective?.trim();
+    if (!title) throw new Error("--title 不能为空");
+    if (!objective) throw new Error("--objective 不能为空");
+    if (input.batchId && (!input.batchExpectedCount || input.batchExpectedCount < 1)) {
+      throw new Error("指定 --batch 时必须提供 --batch-expected");
+    }
+    if (!input.batchId && input.batchExpectedCount && input.batchExpectedCount > 1) {
+      throw new Error("只有多任务批次才需要 --batch-expected");
+    }
+    const workspaceTask = normalizeWorkspaceTaskName(input.workspaceTask);
+    const initialPrompt = input.prompt?.trim() || objective;
+    const idempotencyKey = input.idempotencyKey?.trim()
+      || `${activeRun.runId}:${title}:${objective.slice(0, 80)}`;
+    const batchId = input.batchId?.trim() || (input.batchExpectedCount && input.batchExpectedCount > 1
+      ? createThreadId("b")
+      : undefined);
+    const batchExpectedCount = input.batchExpectedCount ?? (batchId ? 1 : undefined);
+
+    const spawnInput: CreateThreadTaskInput = {
+      parentChatId: chatId,
+      parentScopeKey: scopeKey,
+      chatPlatformId: platformChatId,
+      title,
+      objective,
+      initialPrompt,
+      spawnIdempotencyKey: idempotencyKey,
+      batchId,
+      batchTitle: input.batchTitle ?? title,
+      batchExpectedCount,
+      batchCallbackMode: input.batchMode ?? "wake_on_all_done",
+      batchTimeoutMs: input.batchTimeoutMs,
+      workspaceTask,
+      completionNotify: input.completionNotify ?? "card_only",
+      autoContinue: input.autoContinue !== false,
+      maxTurns: input.maxTurns ?? 15,
+      creatorUserId: context.userId,
+    };
+
+    let reserved = reserveThreadTaskSpawn(this.db, spawnInput);
+    if (reserved.kind === "stale") {
+      await this.cleanupThreadTaskArtifacts(reserved.task);
+      deleteSpawningThreadTask(this.db, reserved.task.id);
+      reserved = reserveThreadTaskSpawn(this.db, spawnInput);
+    }
+    if (reserved.kind === "in_progress") {
+      throw new Error("spawn in progress: 同一幂等键的任务正在创建，请稍后重试");
+    }
+    if (reserved.kind === "existing") {
+      return { output: this.formatThreadTaskSummary(reserved.task) };
+    }
+
+    const task = reserved.task;
+    let rootMsgId: string | undefined;
+    let initReplyMsgId: string | undefined;
+    try {
+      const card = this.buildThreadTaskCard(task);
+      rootMsgId = await this.transport.sendCard(platformChatId, card.header, card.content);
+      if (!rootMsgId) throw new Error("创建主线任务卡失败");
+      updateThreadTaskSpawnHandles(this.db, task.id, { rootMsgId });
+
+      initReplyMsgId = await this.transport.sendReply(
+        platformChatId,
+        "🚀 任务已启动，正在执行…",
+        rootMsgId,
+        { replyInThread: true },
+      );
+      if (!initReplyMsgId) throw new Error("创建 Thread 启动回复失败");
+      updateThreadTaskSpawnHandles(this.db, task.id, {
+        initReplyMsgId,
+        latestMsgId: initReplyMsgId,
+      });
+
+      const threadId = await this.getThreadIdWithRetry(initReplyMsgId, platformChatId);
+      if (!threadId) throw new Error("无法获取新 Thread 的 thread_id");
+      const childScopeKey = buildScopeKey(chatId, threadId);
+      const completed = completeThreadTaskSpawn(this.db, task.id, threadId, childScopeKey, initReplyMsgId);
+      if (!completed) throw new Error("任务创建状态已变化，无法完成 spawn");
+
+      await this.updateThreadTaskCard(task.id);
+      this.queue.push({
+        chatId,
+        scopeKey: childScopeKey,
+        threadId,
+        replyToMsgId: initReplyMsgId,
+        text: initialPrompt,
+        timestamp: Date.now(),
+        strict: true,
+        triggerKind: "thread_dispatch",
+        threadTaskId: task.id,
+        batchId: completed.batchId ?? undefined,
+      });
+      this.log.info("thread task spawned", {
+        chatId,
+        taskId: task.id,
+        threadId,
+        childScopeKey,
+        batchId: completed.batchId ?? null,
+      });
+      return { output: this.formatThreadTaskSummary(completed) };
+    } catch (error) {
+      await this.cleanupSpawnArtifacts(rootMsgId, initReplyMsgId);
+      failThreadTaskSpawn(this.db, task.id);
+      this.log.error("thread task spawn failed", { chatId, taskId: task.id, error: String(error) });
+      throw error;
+    }
+  }
+
+  async executeThreadWakeCommand(
+    chatId: string,
+    ref: string,
+    options: {
+      prompt?: string;
+      autoContinue?: boolean;
+      completionNotify?: ThreadTaskCompletionNotify;
+      batchId?: string;
+      batchExpectedCount?: number;
+      batchMode?: ThreadTaskBatchMode;
+      idempotencyKey?: string;
+    } = {},
+    token?: string,
+    scope?: { scopeKey?: string; threadId?: string; threadTaskId?: string },
+  ): Promise<{ output: string }> {
+    const scopeKey = scope?.scopeKey ?? chatId;
+    if (scope?.threadId || scope?.threadTaskId) {
+      throw new Error("nbt thread wake 只能在单聊主线调用");
+    }
+    if (!isP2PThreadIsolationEnabled()) {
+      throw new Error("P2P thread subtasks are disabled by NIUBOT_P2P_THREAD_ISOLATION=0");
+    }
+    const idempotentKey = options.idempotencyKey?.trim();
+    if (idempotentKey) {
+      const cached = getIdempotentResponse(this.db, chatId, "wake", idempotentKey);
+      if (cached) return JSON.parse(cached) as { output: string };
+    }
+    const { context } = this.requireActiveThreadTurn(scopeKey, token);
+    if (context.triggerKind !== "user" || !context.userId || getUserIsBot(this.db, context.userId)) {
+      throw new Error("callback/非用户回合禁止自动 wake 子任务；请等待用户回复");
+    }
+    const chatRow = this.db.prepare("SELECT type FROM chats WHERE id = ?").get(chatId) as { type: string } | undefined;
+    if (!chatRow || chatRow.type !== "p2p") throw new Error("nbt thread wake 仅支持单聊");
+    const task = resolveThreadTaskRef(this.db, chatId, ref);
+    if (!task) throw new Error(`找不到子任务: ${ref}`);
+    if (!task.threadId || !task.childScopeKey) throw new Error("子任务还没有可用 Thread");
+    if (["running", "spawning", "queued", "cancelled"].includes(task.status)) {
+      throw new Error(`当前任务状态 ${task.status} 不允许 wake`);
+    }
+
+    const oldBatch = task.batchId ? getThreadTaskBatch(this.db, task.batchId) : undefined;
+    let nextBatchId = task.batchId;
+    if (!oldBatch || oldBatch.status !== "open") {
+      nextBatchId = options.batchId?.trim() || null;
+    } else if (options.batchId && options.batchId !== task.batchId) {
+      throw new Error("任务仍在 open 批次中；先完成或取消旧批次，不能直接换批次");
+    }
+    if (nextBatchId && !getThreadTaskBatch(this.db, nextBatchId)) {
+      if (!options.batchExpectedCount || options.batchExpectedCount < 1) {
+        throw new Error("绑定新批次时需要 --batch-expected");
+      }
+      ensureThreadTaskBatch(this.db, {
+        id: nextBatchId,
+        parentChatId: chatId,
+        parentScopeKey: scopeKey,
+        title: nextBatchId,
+        expectedCount: options.batchExpectedCount,
+        batchCallbackMode: options.batchMode ?? "wake_on_all_done",
+      });
+    }
+    const completionNotify = nextBatchId
+      ? "defer_to_batch"
+      : (options.completionNotify ?? "card_only");
+    if (nextBatchId !== (task.batchId ?? null) || task.completionNotify !== completionNotify) {
+      setThreadTaskBatch(this.db, task.id, nextBatchId, completionNotify);
+    }
+
+    const explicitPrompt = options.prompt?.trim();
+    const prompt = explicitPrompt
+      || (task.totalTurnCount === 0 ? task.initialPrompt : (task.latestPrompt || "继续推进当前子任务；完成或需要 Review 时调用 nbt thread report。"));
+    cancelPendingCallbacksForTask(this.db, task.id);
+    if (task.batchId) cancelPendingCallbacksForBatch(this.db, task.batchId);
+    resetThreadTaskPhase(this.db, task.id, explicitPrompt);
+    await this.updateThreadTaskCard(task.id);
+    this.queue.push({
+      chatId,
+      scopeKey: task.childScopeKey,
+      threadId: task.threadId,
+      replyToMsgId: task.latestMsgId ?? task.initReplyMsgId ?? undefined,
+      text: prompt,
+      timestamp: Date.now(),
+      strict: true,
+      triggerKind: "thread_dispatch",
+      threadTaskId: task.id,
+      batchId: nextBatchId ?? undefined,
+    });
+    const result = { output: this.formatThreadTaskSummary(getThreadTaskById(this.db, task.id)!) };
+    if (idempotentKey) putIdempotentResponse(this.db, chatId, "wake", idempotentKey, task.id, JSON.stringify(result));
+    this.log.info("thread task woken", { chatId, taskId: task.id, threadId: task.threadId });
+    return result;
+  }
+
+  async executeThreadProgressCommand(
+    chatId: string,
+    step: string,
+    status?: string,
+    token?: string,
+    scope?: { scopeKey?: string; threadId?: string; threadTaskId?: string; idempotencyKey?: string },
+  ): Promise<{ output: string }> {
+    const scopeKey = scope?.scopeKey ?? chatId;
+    const key = scope?.idempotencyKey?.trim();
+    if (key) {
+      const cached = getIdempotentResponse(this.db, chatId, "progress", key);
+      if (cached) return JSON.parse(cached) as { output: string };
+    }
+    const { activeRun } = this.requireActiveThreadTurn(scopeKey, token);
+    const task = this.requireThreadTaskForScope(scopeKey, scope?.threadTaskId);
+    if (task.status !== "running") throw new Error(`当前任务状态 ${task.status} 不能记录 progress`);
+    const result = recordThreadTaskProgress(this.db, task.id, activeRun.runId, step.trim(), status?.trim());
+    if (!result.ok) {
+      const error = new Error(result.message);
+      (error as any).statusCode = 409;
+      throw error;
+    }
+    await this.updateThreadTaskCard(task.id);
+    const response = { output: `progress recorded (${result.task.phaseTurnCount}/${result.task.maxTurns})` };
+    if (key) putIdempotentResponse(this.db, chatId, "progress", key, task.id, JSON.stringify(response));
+    return response;
+  }
+
+  async executeThreadReportCommand(
+    chatId: string,
+    status: ThreadTaskReportStatus,
+    summary: string,
+    reviewItems?: string,
+    token?: string,
+    scope?: { scopeKey?: string; threadId?: string; threadTaskId?: string; idempotencyKey?: string },
+  ): Promise<{ output: string }> {
+    const scopeKey = scope?.scopeKey ?? chatId;
+    const key = scope?.idempotencyKey?.trim();
+    if (key) {
+      const cached = getIdempotentResponse(this.db, chatId, "report", key);
+      if (cached) return JSON.parse(cached) as { output: string };
+    }
+    const { activeRun } = this.requireActiveThreadTurn(scopeKey, token);
+    const task = this.requireThreadTaskForScope(scopeKey, scope?.threadTaskId);
+    const result = recordThreadTaskReport(
+      this.db,
+      task.id,
+      activeRun.runId,
+      status,
+      summary.trim(),
+      reviewItems?.trim(),
+    );
+    if (!result.ok) {
+      const error = new Error(result.message);
+      (error as any).statusCode = 409;
+      throw error;
+    }
+    await this.updateThreadTaskCard(task.id);
+    this.notifyThreadTaskTerminal(result.task);
+    const response = { output: `report recorded: ${result.task.status} (${result.task.id})` };
+    if (key) putIdempotentResponse(this.db, chatId, "report", key, task.id, JSON.stringify(response));
+    return response;
+  }
+
+  async executeThreadCancelCommand(
+    chatId: string,
+    options: { ref?: string; batchId?: string; reason?: string; idempotencyKey?: string },
+    token?: string,
+    scope?: { scopeKey?: string; threadId?: string; threadTaskId?: string },
+  ): Promise<{ output: string }> {
+    const scopeKey = scope?.scopeKey ?? chatId;
+    const key = options.idempotencyKey?.trim();
+    if (key) {
+      const cached = getIdempotentResponse(this.db, chatId, "cancel", key);
+      if (cached) return JSON.parse(cached) as { output: string };
+    }
+    this.requireActiveThreadTurn(scopeKey, token);
+    if (options.batchId) {
+      const batch = getThreadTaskBatch(this.db, options.batchId);
+      if (!batch || batch.parentChatId !== chatId) throw new Error(`找不到批次: ${options.batchId}`);
+      const tasks = listPersistedThreadTasks(this.db, chatId, { batchId: options.batchId, status: "all" });
+      for (const task of tasks) {
+        if (task.status === "spawning") {
+          await this.cleanupThreadTaskArtifacts(task);
+          deleteSpawningThreadTask(this.db, task.id);
+        }
+      }
+      cancelThreadTaskBatch(this.db, options.batchId, options.reason);
+      for (const task of tasks) {
+        if (task.status !== "spawning") {
+          this.clearThreadTaskQueue(task);
+          await this.updateThreadTaskCard(task.id);
+        }
+      }
+      const response = { output: `cancelled batch ${options.batchId} (${tasks.length} tasks)` };
+      if (key) putIdempotentResponse(this.db, chatId, "cancel", key, null, JSON.stringify(response));
+      return response;
+    }
+    if (!options.ref) throw new Error("需要 task_id / thread_id 或 --batch");
+    const task = resolveThreadTaskRef(this.db, chatId, options.ref);
+    if (!task) throw new Error(`找不到子任务: ${options.ref}`);
+    if (task.status === "spawning") {
+      await this.cleanupThreadTaskArtifacts(task);
+      deleteSpawningThreadTask(this.db, task.id);
+      const response = { output: `cancelled spawning task ${task.id}` };
+      if (key) putIdempotentResponse(this.db, chatId, "cancel", key, task.id, JSON.stringify(response));
+      return response;
+    }
+    cancelThreadTask(this.db, task.id, options.reason);
+    this.clearThreadTaskQueue(task);
+    await this.updateThreadTaskCard(task.id);
+    const response = { output: `cancelled ${task.id}` };
+    if (key) putIdempotentResponse(this.db, chatId, "cancel", key, task.id, JSON.stringify(response));
+    return response;
+  }
+
+  listThreadTasks(
+    chatId: string,
+    options: { status?: "active" | "waiting_review" | "all"; batchId?: string } = {},
+  ): { output: string } {
+    const tasks = listPersistedThreadTasks(this.db, chatId, options);
+    if (tasks.length === 0) return { output: "No thread tasks." };
+    return {
+      output: tasks.map((task) => this.formatThreadTaskSummary(task)).join("\n\n"),
+    };
+  }
+
+  getThreadTaskStatus(chatId: string, ref: string): { output: string } {
+    const task = resolveThreadTaskRef(this.db, chatId, ref);
+    if (!task) throw new Error(`找不到子任务: ${ref}`);
+    return { output: this.formatThreadTaskDetail(task) };
+  }
+
+  private requireActiveThreadTurn(
+    scopeKey: string,
+    token?: string,
+  ): { context: ActiveScheduleAgentCommandContext; activeRun: NonNullable<ReturnType<RuntimeStateStore["getActiveRunForScope"]>> } {
+    const context = this.activeScheduleAgentCommands.get(scopeKey);
+    const activeRun = this.runtimeState.getActiveRunForScope(scopeKey);
+    if (!context || !activeRun || activeRun.runId !== context.runId || activeRun.stage !== "agent_running") {
+      throw new Error("thread 命令必须在当前活动 Agent 回合内执行");
+    }
+    if (!token || token !== context.token) {
+      throw new Error("thread 请求缺少或携带错误的会话令牌");
+    }
+    return { context, activeRun };
+  }
+
+  private requireThreadTaskForScope(scopeKey: string, threadTaskId?: string): ThreadTaskRow {
+    const task = threadTaskId
+      ? getThreadTaskById(this.db, threadTaskId)
+      : getThreadTaskByScope(this.db, scopeKey);
+    if (!task || task.childScopeKey !== scopeKey) {
+      throw new Error("当前作用域没有对应的子任务");
+    }
+    return task;
+  }
+
+  private getPlatformChatId(chatId: string): string | undefined {
+    const cached = this.platformChatIds.get(chatId);
+    if (cached) return cached;
+    const row = this.db.prepare("SELECT platform_id FROM chats WHERE id = ?").get(chatId) as
+      | { platform_id: string }
+      | undefined;
+    if (row) this.platformChatIds.set(chatId, row.platform_id);
+    return row?.platform_id;
+  }
+
+  private async getThreadIdWithRetry(messageId: string, platformChatId: string): Promise<string | undefined> {
+    const delays = [0, 300, 600, 1200];
+    for (const delay of delays) {
+      if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+      const threadId = await this.transport.getMessageThreadId?.(messageId, { chatPlatformId: platformChatId });
+      if (threadId) return threadId;
+    }
+    return undefined;
+  }
+
+  private async deleteMessageWithRetry(messageId: string | undefined): Promise<boolean> {
+    if (!messageId || !this.transport.deleteMessage) return false;
+    const delays = [0, 300, 600, 1200];
+    for (const delay of delays) {
+      if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+      try {
+        await this.transport.deleteMessage(messageId);
+        return true;
+      } catch { /* retry */ }
+    }
+    return false;
+  }
+
+  private async cleanupSpawnArtifacts(rootMsgId?: string, initReplyMsgId?: string): Promise<void> {
+    if (initReplyMsgId) await this.deleteMessageWithRetry(initReplyMsgId);
+    if (rootMsgId) {
+      const deleted = await this.deleteMessageWithRetry(rootMsgId);
+      if (!deleted) {
+        await this.safeUpdateThreadCard(rootMsgId, "🔴 创建失败", "该任务创建中断，请忽略此卡");
+      }
+    }
+  }
+
+  private async cleanupThreadTaskArtifacts(task: ThreadTaskRow): Promise<void> {
+    await this.cleanupSpawnArtifacts(task.rootMsgId ?? undefined, task.initReplyMsgId ?? undefined);
+  }
+
+  private async safeUpdateThreadCard(rootMsgId: string, header: string, content: string): Promise<void> {
+    if (!this.transport.updateCard) return;
+    try {
+      await this.transport.updateCard(rootMsgId, header, content);
+    } catch (error) {
+      this.log.warn("thread task card update failed", { rootMsgId, error: String(error) });
+    }
+  }
+
+  private buildThreadTaskCard(task: ThreadTaskRow): { header: string; content: string } {
+    const status = threadTaskStatusLabel(task.status);
+    const link = task.threadId ? threadTaskUrl(task.chatPlatformId, task.threadId) : "创建中…";
+    const progress = task.progressStatus ? `\n**进展：** ${task.progressStatus}` : "";
+    const summary = task.lastSummary ? `\n**最近结论：** ${task.lastSummary}` : "";
+    const review = task.reviewItems ? `\n**待拍板：** ${task.reviewItems}` : "";
+    return {
+      header: `🧵 ${status} · ${task.title}`,
+      content: `**目标：** ${task.objective}\n\n**任务 ID：** ${task.id}\n**Thread：** ${link}${progress}${summary}${review}`,
+    };
+  }
+
+  private async updateThreadTaskCard(taskId: string): Promise<void> {
+    const task = getThreadTaskById(this.db, taskId);
+    if (!task?.rootMsgId) return;
+    const card = this.buildThreadTaskCard(task);
+    await this.safeUpdateThreadCard(task.rootMsgId, card.header, card.content);
+  }
+
+  private formatThreadTaskSummary(task: ThreadTaskRow): string {
+    const link = task.threadId ? threadTaskUrl(task.chatPlatformId, task.threadId) : "thread unavailable";
+    return [
+      `${task.id} [${task.status}] ${task.title}`,
+      `  thread: ${task.threadId ?? "-"}`,
+      `  url: ${link}`,
+      `  turns: ${task.phaseTurnCount}/${task.maxTurns} (total ${task.totalTurnCount})`,
+      task.batchId ? `  batch: ${task.batchId}` : "",
+      task.progressStatus ? `  progress: ${task.progressStatus}` : "",
+      task.lastSummary ? `  summary: ${task.lastSummary}` : "",
+    ].filter(Boolean).join("\n");
+  }
+
+  private formatThreadTaskDetail(task: ThreadTaskRow): string {
+    return [
+      this.formatThreadTaskSummary(task),
+      `  objective: ${task.objective}`,
+      `  batch: ${task.batchId ?? "-"}`,
+      `  notify: ${task.completionNotify}`,
+      `  auto_continue: ${task.autoContinue ? "true" : "false"}`,
+      `  fails: ${task.consecutiveFails}`,
+      task.reviewItems ? `  review_items: ${task.reviewItems}` : "",
+    ].filter(Boolean).join("\n");
+  }
+
+  private clearThreadTaskQueue(task: ThreadTaskRow): void {
+    if (!task.childScopeKey) return;
+    this.queue.drain(task.childScopeKey, (message) => message.threadTaskId === task.id || message.triggerKind === "thread_continue");
+    if (this.queue.isBusy(task.childScopeKey)) this.queue.cancel(task.childScopeKey);
+  }
+
+  private enqueueThreadCallback(callback: ThreadTaskCallbackRow): void {
+    this.queue.push({
+      chatId: callback.parentChatId,
+      scopeKey: callback.parentScopeKey,
+      text: callback.payload,
+      timestamp: Date.now(),
+      triggerKind: callback.kind === "batch" ? "thread_batch_callback" : "thread_callback",
+      callbackId: callback.id,
+      batchId: callback.kind === "batch" ? callback.sourceId : undefined,
+    });
+  }
+
+  private enqueueThreadContinue(task: ThreadTaskRow): void {
+    if (task.status !== "running" || !task.threadId || !task.childScopeKey) return;
+    this.queue.drain(task.childScopeKey, (message) => message.triggerKind === "thread_continue");
+    this.queue.push({
+      chatId: task.parentChatId,
+      scopeKey: task.childScopeKey,
+      threadId: task.threadId,
+      replyToMsgId: task.latestMsgId ?? task.initReplyMsgId ?? undefined,
+      text: "继续推进当前子任务。若还能自主推进，结束前调用 nbt thread progress；若到达 Review 检查点、完成或阻塞，先输出结论再调用 nbt thread report。",
+      timestamp: Date.now(),
+      strict: true,
+      triggerKind: "thread_continue",
+      threadTaskId: task.id,
+      batchId: task.batchId ?? undefined,
+    });
+  }
+
+  private notifyThreadTaskTerminal(task: ThreadTaskRow): void {
+    const live = getThreadTaskById(this.db, task.id);
+    if (!live || live.status === "running" || live.status === "queued" || live.status === "spawning") return;
+    if (live.batchId) {
+      const batch = getThreadTaskBatch(this.db, live.batchId);
+      if (batch) {
+        const callback = tryCreateThreadBatchCallback(this.db, batch.id);
+        if (callback) this.enqueueThreadCallback(callback);
+      }
+      return;
+    }
+    if (live.completionNotify === "wake_parent") {
+      cancelPendingCallbacksForTask(this.db, live.id);
+      const callback = createSingleTaskCallback(this.db, live);
+      if (callback) this.enqueueThreadCallback(callback);
+    }
+  }
+
+  private async settleThreadTaskTurn(
+    taskId: string,
+    runId: string,
+    outcome: "ok" | "error" | "stopped",
+    responseText: string,
+  ): Promise<void> {
+    const task = getThreadTaskById(this.db, taskId);
+    if (!task || task.activeRunId !== runId || task.status === "cancelled") return;
+    const summary = stripInternalTags(responseText).trim().slice(0, 800);
+    const reportSubmitted = task.lastReportRunId === runId;
+    const progressSubmitted = task.lastProgressRunId === runId;
+
+    if (reportSubmitted) {
+      clearThreadTaskActiveRun(this.db, taskId);
+      await this.updateThreadTaskCard(taskId);
+      this.notifyThreadTaskTerminal(getThreadTaskById(this.db, taskId)!);
+      return;
+    }
+
+    if (outcome === "error" && task.status === "waiting_review") {
+      clearThreadTaskActiveRun(this.db, taskId);
+      await this.updateThreadTaskCard(taskId);
+      this.notifyThreadTaskTerminal(task);
+      return;
+    }
+
+    if (outcome === "error") {
+      const fails = recordThreadTaskFailure(this.db, taskId);
+      if (fails >= 3) {
+        const blocked = setThreadTaskStatus(this.db, taskId, "blocked", {
+          lastSummary: summary || `连续失败 ${fails} 次`,
+        });
+        clearThreadTaskActiveRun(this.db, taskId);
+        if (blocked) {
+          await this.updateThreadTaskCard(taskId);
+          this.notifyThreadTaskTerminal(blocked);
+        }
+      } else {
+        clearThreadTaskActiveRun(this.db, taskId);
+        const running = getThreadTaskById(this.db, taskId);
+        if (running) this.enqueueThreadContinue(running);
+        await this.updateThreadTaskCard(taskId);
+      }
+      return;
+    }
+
+    if (outcome === "stopped") {
+      clearThreadTaskActiveRun(this.db, taskId);
+      if (task.status === "running") {
+        const waiting = setThreadTaskStatus(this.db, taskId, "waiting_review", {
+          lastSummary: summary || "回合被中断，等待指令",
+        });
+        if (waiting) {
+          await this.updateThreadTaskCard(taskId);
+          this.notifyThreadTaskTerminal(waiting);
+        }
+      } else if (task.status === "waiting_review") {
+        await this.updateThreadTaskCard(taskId);
+        this.notifyThreadTaskTerminal(task);
+      }
+      return;
+    }
+
+    if (progressSubmitted) {
+      if (task.autoContinue && task.phaseTurnCount < task.maxTurns) {
+        clearThreadTaskActiveRun(this.db, taskId);
+        const running = getThreadTaskById(this.db, taskId);
+        if (running) this.enqueueThreadContinue(running);
+        await this.updateThreadTaskCard(taskId);
+      } else if (task.phaseTurnCount >= task.maxTurns) {
+        const blocked = setThreadTaskStatus(this.db, taskId, "blocked", {
+          lastSummary: `达到阶段轮次上限 ${task.maxTurns}`,
+        });
+        clearThreadTaskActiveRun(this.db, taskId);
+        if (blocked) {
+          await this.updateThreadTaskCard(taskId);
+          this.notifyThreadTaskTerminal(blocked);
+        }
+      } else {
+        const waiting = setThreadTaskStatus(this.db, taskId, "waiting_review", {
+          lastSummary: summary || "已记录进展，等待用户指令",
+        });
+        clearThreadTaskActiveRun(this.db, taskId);
+        if (waiting) {
+          await this.updateThreadTaskCard(taskId);
+          this.notifyThreadTaskTerminal(waiting);
+        }
+      }
+      return;
+    }
+
+    const waiting = setThreadTaskStatus(this.db, taskId, "waiting_review", {
+      lastSummary: summary || "本轮未上报进展，等待用户指令",
+    });
+    clearThreadTaskActiveRun(this.db, taskId);
+    if (waiting) {
+      await this.updateThreadTaskCard(taskId);
+      this.notifyThreadTaskTerminal(waiting);
+    }
+  }
+
+  private async runThreadTaskMaintenance(): Promise<void> {
+    if (!isP2PThreadIsolationEnabled()) return;
+    for (const batch of getExpiredOpenBatches(this.db)) {
+      const callback = tryCreateThreadBatchCallback(this.db, batch.id, { reason: "timeout" });
+      if (callback) this.enqueueThreadCallback(callback);
+    }
+    this.replayPendingThreadCallbacks();
+    cleanupThreadIdempotency(this.db);
+  }
+
+  private replayPendingThreadCallbacks(): void {
+    if (!isP2PThreadIsolationEnabled()) return;
+    for (const callback of getPendingThreadCallbacks(this.db)) {
+      if (this.queue.pendingCount(callback.parentScopeKey) > 0) continue;
+      if (this.queue.isBusy(callback.parentScopeKey)) continue;
+      this.enqueueThreadCallback(callback);
+    }
+  }
+
+  private handleThreadCommandSideEffects(
+    scope: SessionScope,
+    commandText: string,
+  ): void {
+    if (!scope.threadId) return;
+    const command = commandText.trim().split(/\s+/)[0]?.toLowerCase();
+    if (!command || !["/stop", "/new", "/clear"].includes(command)) return;
+    const task = getThreadTaskByThreadId(this.db, scope.chatId, scope.threadId);
+    if (!task) return;
+    this.queue.drain(scope.scopeKey, (message) => message.triggerKind === "thread_continue");
+    setThreadTaskStatus(this.db, task.id, "waiting_review", {
+      lastSummary: `用户通过 ${command} 暂停当前回合，等待指令`,
+    });
+    cancelPendingCallbacksForTask(this.db, task.id);
+    if (task.batchId) cancelPendingCallbacksForBatch(this.db, task.batchId);
+    void this.updateThreadTaskCard(task.id);
+  }
+
+  private maybeResumeThreadTaskOnUserMessage(
+    scope: SessionScope,
+    message: NormalizedMessage,
+    commandText: string,
+  ): void {
+    if (!scope.threadId || message.senderIsBot) return;
+    if (commandText.trim().startsWith("/")) return;
+    const task = getThreadTaskByThreadId(this.db, scope.chatId, scope.threadId);
+    if (!task) return;
+    if (!["waiting_review", "blocked", "done"].includes(task.status)) return;
+    if (task.batchId) {
+      const batch = getThreadTaskBatch(this.db, task.batchId);
+      if (batch && batch.status !== "open") {
+        setThreadTaskBatch(this.db, task.id, null, "card_only");
+      }
+    }
+    resetThreadTaskPhase(this.db, task.id, message.contentText.trim() || undefined);
+    cancelPendingCallbacksForTask(this.db, task.id);
+    if (task.batchId) cancelPendingCallbacksForBatch(this.db, task.batchId);
+    void this.updateThreadTaskCard(task.id);
+  }
+
   /** 构建 Goal 每轮注入的引导（目标原文 + 检查引导 + 进展：全局状态与最近步骤，防遗忘）。 */
   private buildGoalTurnPrompt(goal: ActiveGoal): string {
     const parts: string[] = [];
@@ -4292,7 +5124,7 @@ export class Pipeline {
       platformChatId = row?.platform_id;
     }
     if (!platformChatId) return;
-    const strict = this.isStrictTopicChat(chatId);
+    const strict = this.mustStayInThread(chatId, threadId);
     if (strict && !replyToMsgId) {
       this.log.warn("cron failure skipped for strict topic without reply anchor", {
         chatId,
@@ -6028,6 +6860,13 @@ export class Pipeline {
     const threadId = parsedScope.threadId;
     const isolated = Boolean(threadId);
     const strict = messages.at(-1)?.strict ?? this.isStrictTopicChat(chatId);
+    let threadTaskForTurn = getThreadTaskByScope(this.db, scopeKey);
+    const callbackIds = messages
+      .map((message) => message.callbackId)
+      .filter((id): id is string => !!id);
+    let threadTaskRunStarted = false;
+    let threadTaskOutcome: "ok" | "error" | "stopped" = "error";
+    let threadTaskResponseText = "";
     const transition = this.globalSessionTransition ?? this.sessionTransitionLocks.get(scopeKey);
     if (transition) {
       this.log.info("queued run waiting for session transition", { chatId, runId: runId ?? null });
@@ -6163,10 +7002,19 @@ export class Pipeline {
         return;
       }
       if (discardStaleCollabRun("before session creation")) return;
+      const liveTaskForTurn = runId ? getThreadTaskByScope(this.db, scopeKey) : undefined;
+      if (liveTaskForTurn
+        && ["queued", "running", "waiting_review"].includes(liveTaskForTurn.status)) {
+        threadTaskForTurn = liveTaskForTurn;
+        startThreadTaskTurn(this.db, liveTaskForTurn.id, runId!);
+        threadTaskRunStarted = true;
+        void this.updateThreadTaskCard(liveTaskForTurn.id);
+      }
       const chatSession = await this.getOrCreateSession(scopeKey, chatId, threadId, firstMsgId, signal, collabToken);
       if (discardStaleCollabRun("after session creation")) return;
       this.backendForSession(chatSession).refreshSessionEnv?.(chatSession.agentSession, {
         threadId: lastMsg?.threadId,
+        threadTaskId: threadTaskForTurn?.id,
         replyToMsgId: lastMsg?.platformMsgId ?? lastMsg?.replyToMsgId,
         collabTurnToken: collabToken,
       });
@@ -6253,9 +7101,26 @@ export class Pipeline {
         }
       }
 
+      const liveThreadTask = getThreadTaskByScope(this.db, scopeKey);
+      if (liveThreadTask) {
+        let workspacePath: string | null = null;
+        try {
+          workspacePath = liveThreadTask.workspaceTask
+            ? resolveWorkspaceTaskPath(this.workingDirectory, liveThreadTask.workspaceTask)
+            : null;
+        } catch (error) {
+          this.log.warn("thread task workspace path invalid", {
+            taskId: liveThreadTask.id,
+            error: String(error),
+          });
+        }
+        messageToSend = `${buildThreadTaskStatePrompt(liveThreadTask, workspacePath)}\n\n${messageToSend}`;
+      }
+
       markMessagesAgentSeen(this.db, [...msgIds, ...collabSupplement.messageIds]);
 
       if (signal?.aborted) {
+        threadTaskOutcome = "stopped";
         this.log.info("process cancelled before sending to agent", { chatId });
         if (!isLoopTurn && !this.globalSessionTransition && !this.sessionTransitionLocks.has(scopeKey)) {
           await this.archiveSession(scopeKey, chatId);
@@ -6306,6 +7171,8 @@ export class Pipeline {
           userId: uniqueSenderIds.length === 1 ? uniqueSenderIds[0]! : commandUserId,
           chatType: processChatType,
           userTurn: isLoopTurn || uniqueSenderIds.length === 1,
+          triggerKind: lastMsg?.triggerKind ?? "user",
+          threadTaskId: lastMsg?.threadTaskId,
           token: this.chatScheduleTokens.get(scopeKey) ?? "",
         });
         try {
@@ -6324,6 +7191,7 @@ export class Pipeline {
       })();
       const agentResult = await runAgent(messageToSend);
       if (agentResult.status === "stopped") {
+        threadTaskOutcome = "stopped";
         this.log.info("prompt cancelled, no response to send", { chatId });
         // 本回合若刚通过 nbt goal start 创建了 Goal：以 stopped 结算并清理，避免孤儿 Goal 吞后续消息
         const orphanGoal = this.activeGoals.get(scopeKey);
@@ -6515,9 +7383,14 @@ export class Pipeline {
         collabTurn: isCollabTurn,
       });
       if (sendResult.ok) {
+        threadTaskOutcome = response.cancelled ? "stopped" : "ok";
+        threadTaskResponseText = response.text;
         sentPlatformMsgId = sendResult.platformMsgId;
         deliveredResponseBody = sendResult.method === "card"
           || sendResult.deliveredContent === sendResult.sentText;
+        for (const callbackId of callbackIds) {
+          markThreadTaskCallbackDelivered(this.db, callbackId);
+        }
         // 发出去用飞书 at；历史统一成短号。降级错误文案仍按实际交付内容回写。
         deliveredText = sendResult.deliveredContent === sendResult.sentText
           ? sendResult.historyText
@@ -6540,6 +7413,7 @@ export class Pipeline {
           updateMessageContent(this.db, replyMsgId, deliveredText);
         }
         updateMessagePlatformId(this.db, replyMsgId, sentPlatformMsgId);
+        if (threadTaskForTurn) updateThreadTaskLatestMessage(this.db, threadTaskForTurn.id, sentPlatformMsgId);
       }
 
       if (isCollabTurn && collabState && collabDecision) {
@@ -6597,6 +7471,7 @@ export class Pipeline {
         this.markRuntimeRun(runId, "failed", "response not delivered to IM");
       }
     } catch (err) {
+      threadTaskOutcome = signal?.aborted ? "stopped" : "error";
       this.log.error("pipeline error", { chatId, error: String(err) });
       // 本回合刚创建的 Goal 异常退出：结算为 failed 并清理，避免孤儿 Goal 吞后续消息
       const failedGoal = this.activeGoals.get(scopeKey);
@@ -6642,6 +7517,22 @@ export class Pipeline {
         } catch { /* give up */ }
       }
     } finally {
+      if (threadTaskRunStarted && threadTaskForTurn && runId) {
+        try {
+          await this.settleThreadTaskTurn(
+            threadTaskForTurn.id,
+            runId,
+            threadTaskOutcome,
+            threadTaskResponseText,
+          );
+        } catch (error) {
+          this.log.warn("thread task settlement failed", {
+            chatId,
+            taskId: threadTaskForTurn.id,
+            error: String(error),
+          });
+        }
+      }
       if (activeCollabContext && this.activeCollabTurns.get(scopeKey) === activeCollabContext) {
         this.activeCollabTurns.delete(scopeKey);
       }
@@ -6685,7 +7576,7 @@ export class Pipeline {
     collabTurnToken?: string,
   ): Promise<ChatSession> {
     const isolated = Boolean(threadId);
-    const strict = this.isStrictTopicChat(chatId);
+    const strict = Boolean(threadId) || this.isStrictTopicChat(chatId);
     let platformChatId = this.platformChatIds.get(chatId);
     if (!platformChatId) {
       const platformRow = this.db.prepare("SELECT platform_id FROM chats WHERE id = ?")
@@ -6744,6 +7635,7 @@ export class Pipeline {
         chatId,
         scopeKey,
         threadId,
+        threadTaskId: threadId ? getThreadTaskByThreadId(this.db, chatId, threadId)?.id : undefined,
         replyToMsgId: activeRun?.replyToPlatformMsgId,
         chatType,
         dbPath: this.dbPath,
@@ -6807,6 +7699,7 @@ export class Pipeline {
         chatId,
         scopeKey,
         threadId,
+        threadTaskId: threadId ? getThreadTaskByThreadId(this.db, chatId, threadId)?.id : undefined,
         replyToMsgId: activeRun?.replyToPlatformMsgId,
         chatType,
       dbPath: this.dbPath,
@@ -6940,13 +7833,23 @@ export class Pipeline {
     );
     const parts = [sessionProfile];
     if (threadId) {
-      parts.push(`<topic-isolation>
+      const threadTask = getThreadTaskByThreadId(this.db, chatId, threadId);
+      if (threadTask) {
+        parts.push(buildThreadTaskRulesPrompt());
+      } else {
+        parts.push(`<topic-isolation>
 当前是话题群中的一个独立话题 session，与同群其他话题并行。
 工作目录是共享的。长写入前先 git status；不要默认独占仓库。
 会改同一批文件的长任务：用 nbt task。
 cap=4 只限制本群同时跑的主 session，不含 /task。
 /stop 只停本话题。
 </topic-isolation>`);
+      }
+    } else if (chatType === "p2p" && isP2PThreadIsolationEnabled()) {
+      parts.push(`<p2p-thread-subtasks>
+多任务并行时优先使用 nbt thread spawn（同批用 --batch 与 --batch-expected 聚合）；子任务会折叠在单聊 Thread 内。
+用 nbt thread list / status 查看；需要用户拍板时才用 nbt thread report 回传。
+</p2p-thread-subtasks>`);
     }
     if (normalContext) {
       parts.push(`<session-state>\n${normalContext}\n</session-state>`);

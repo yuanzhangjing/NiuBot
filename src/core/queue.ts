@@ -3,6 +3,15 @@ import { createLogger } from "../logger.js";
 
 const log = createLogger("queue");
 
+export type TriggerKind =
+  | "user"
+  | "loop_continuation"
+  | "restart_wake"
+  | "thread_dispatch"
+  | "thread_continue"
+  | "thread_callback"
+  | "thread_batch_callback";
+
 export interface QueuedMessage {
   chatId: string;
   /** 队列键：非隔离时 === chatId；隔离时 c5#omt_aaa。 */
@@ -23,13 +32,17 @@ export interface QueuedMessage {
   /** 消息在 DB 中的 ID，用于 runtime 事件关联 */
   dbMsgId?: number;
   /** 触发来源：用户消息（默认）或内部续接事件 */
-  triggerKind?: "user" | "loop_continuation" | "restart_wake";
+  triggerKind?: TriggerKind;
   /** triggerKind 为 loop_continuation 时携带的 Loop Job ID（内部事件，不写库） */
   loopJobId?: number;
   /** 原始用户文本是否以 /loop 或 /cron 开头；回复渲染后仍保留调度意图。 */
   scheduleCommand?: boolean;
   /** 这条消息是否是严格多 Bot 协作回合；普通群消息不能借用协作状态。 */
   collabTurn?: boolean;
+  /** P2P thread task metadata (internal triggers do not write user messages). */
+  threadTaskId?: string;
+  batchId?: string;
+  callbackId?: string;
 }
 
 interface ChatQueue {

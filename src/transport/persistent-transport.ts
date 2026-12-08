@@ -234,6 +234,18 @@ export class PersistentTransport implements TransportClient {
     await this.enqueueOutbound({ kind: "edit", msgId, text }, options);
   }
 
+  /** Card status refresh is a side channel; fail fast instead of losing ordering in the outbox. */
+  async updateCard(msgId: string, header: string, content: string, options?: DeliveryOptions): Promise<void> {
+    if (!this.adapter.updateCard) throw new Error("updateCard is not supported by this adapter");
+    await this.adapter.updateCard(msgId, header, content);
+  }
+
+  /** Orphan-card cleanup is best-effort with caller-owned retries. */
+  async deleteMessage(msgId: string, options?: DeliveryOptions): Promise<void> {
+    if (!this.adapter.deleteMessage) throw new Error("deleteMessage is not supported by this adapter");
+    await this.adapter.deleteMessage(msgId);
+  }
+
   addReaction(chatId: string, msgId: string, emoji: string, options?: DeliveryOptions): Promise<void> {
     return this.adapter.addReaction(chatId, msgId, emoji, options);
   }

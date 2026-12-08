@@ -44,6 +44,7 @@ import { handleGoal } from "./cli/goal.js";
 import { handleFeishu, handleFeishuRun } from "./cli/feishu.js";
 import { handleTimezoneCli } from "./cli/timezone.js";
 import { handleCollab } from "./cli/collab.js";
+import { handleThread } from "./cli/thread.js";
 import { parseArgs } from "./cli/args.js";
 import { formatLocalDateTimeWithTZ } from "./tz.js";
 
@@ -69,6 +70,7 @@ const sessionCommands = new Set([
   "restart",
   "goal",
   "collab",
+  "thread",
 ]);
 const publicCommands = new Set([
   undefined,
@@ -197,6 +199,9 @@ async function main(): Promise<void> {
       break;
     case "collab":
       await handleCollab(args.slice(1));
+      break;
+    case "thread":
+      await handleThread(args.slice(1));
       break;
     case "restart":
       await handleRestart(args.slice(1));
@@ -558,6 +563,7 @@ Commands:
   restart                                   Restart the Engine (safe pipeline, notifies current chat)
   goal          start|progress|finish       Manage the current Goal (token-protected)
   collab        turn                       Submit the current multi-Bot turn action
+  thread        spawn|wake|progress|report|cancel|list|status  Manage P2P thread subtasks
   system-rules                             Show NiuBot Engine system rules
   whoami                                    Show current scene info
   feishu        <args...>                   Run the official lark-cli as the current Bot (identity handled automatically)

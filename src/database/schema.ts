@@ -991,6 +991,113 @@ const migrations: Migration[] = [
       }
     },
   },
+  {
+    version: 42,
+    description: "Persist P2P thread tasks, batches, callbacks, and command idempotency",
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS thread_task_batches (
+          id                   TEXT PRIMARY KEY,
+          parent_chat_id       TEXT NOT NULL,
+          parent_scope_key     TEXT NOT NULL,
+          title                TEXT NOT NULL DEFAULT '',
+          expected_count       INTEGER NOT NULL CHECK (expected_count >= 1),
+          spawned_count        INTEGER NOT NULL DEFAULT 0,
+          batch_callback_mode  TEXT NOT NULL DEFAULT 'wake_on_all_done'
+                               CHECK (batch_callback_mode IN ('wake_on_all_done', 'card_only')),
+          timeout_ms           INTEGER,
+          timeout_at           TEXT,
+          status               TEXT NOT NULL DEFAULT 'open'
+                               CHECK (status IN ('open', 'notified', 'cancelled')),
+          notified_at          TEXT,
+          created_at           TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at           TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_thread_task_batches_parent
+          ON thread_task_batches (parent_chat_id, status);
+        CREATE INDEX IF NOT EXISTS idx_thread_task_batches_timeout
+          ON thread_task_batches (status, timeout_at);
+
+        CREATE TABLE IF NOT EXISTS thread_tasks (
+          id                    TEXT PRIMARY KEY,
+          parent_chat_id        TEXT NOT NULL,
+          parent_scope_key      TEXT NOT NULL,
+          chat_platform_id      TEXT NOT NULL,
+          spawn_idempotency_key TEXT,
+          thread_id             TEXT UNIQUE,
+          child_scope_key       TEXT UNIQUE,
+          root_msg_id           TEXT,
+          init_reply_msg_id     TEXT,
+          latest_msg_id         TEXT,
+          batch_id              TEXT REFERENCES thread_task_batches(id),
+          workspace_task        TEXT,
+          title                 TEXT NOT NULL,
+          objective             TEXT NOT NULL,
+          initial_prompt        TEXT NOT NULL,
+          latest_prompt         TEXT NOT NULL DEFAULT '',
+          status                TEXT NOT NULL DEFAULT 'spawning'
+                                CHECK (status IN ('spawning', 'queued', 'running', 'waiting_review', 'blocked', 'done', 'cancelled')),
+          auto_continue         INTEGER NOT NULL DEFAULT 1,
+          total_turn_count      INTEGER NOT NULL DEFAULT 0,
+          phase_turn_count      INTEGER NOT NULL DEFAULT 0,
+          max_turns             INTEGER NOT NULL DEFAULT 15,
+          consecutive_fails     INTEGER NOT NULL DEFAULT 0,
+          active_run_id         TEXT,
+          last_progress_run_id  TEXT,
+          last_report_run_id    TEXT,
+          progress_status       TEXT NOT NULL DEFAULT '',
+          progress_steps        TEXT NOT NULL DEFAULT '[]',
+          last_summary          TEXT NOT NULL DEFAULT '',
+          review_items          TEXT NOT NULL DEFAULT '',
+          completion_notify     TEXT NOT NULL DEFAULT 'card_only'
+                                CHECK (completion_notify IN ('card_only', 'wake_parent', 'defer_to_batch')),
+          creator_user_id       TEXT,
+          last_reported_at      TEXT,
+          created_at            TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at            TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_thread_tasks_spawn_idem
+          ON thread_tasks (parent_chat_id, spawn_idempotency_key)
+          WHERE spawn_idempotency_key IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_thread_tasks_parent_status
+          ON thread_tasks (parent_chat_id, status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_thread_tasks_batch
+          ON thread_tasks (batch_id, status);
+
+        CREATE TABLE IF NOT EXISTS thread_task_callbacks (
+          id                TEXT PRIMARY KEY,
+          parent_chat_id    TEXT NOT NULL,
+          parent_scope_key  TEXT NOT NULL,
+          kind              TEXT NOT NULL CHECK (kind IN ('single', 'batch')),
+          source_id         TEXT NOT NULL,
+          dedup_key         TEXT NOT NULL UNIQUE,
+          payload           TEXT NOT NULL,
+          status            TEXT NOT NULL DEFAULT 'pending'
+                            CHECK (status IN ('pending', 'delivered', 'cancelled')),
+          created_at        TEXT NOT NULL DEFAULT (datetime('now')),
+          delivered_at      TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_thread_task_callbacks_pending
+          ON thread_task_callbacks (parent_chat_id, status, created_at);
+
+        CREATE TABLE IF NOT EXISTS thread_task_idempotency (
+          chat_id          TEXT NOT NULL,
+          command          TEXT NOT NULL CHECK (command IN ('wake', 'progress', 'report', 'cancel')),
+          idempotency_key  TEXT NOT NULL,
+          task_id          TEXT,
+          response_json    TEXT NOT NULL,
+          created_at       TEXT NOT NULL DEFAULT (datetime('now')),
+          PRIMARY KEY (chat_id, command, idempotency_key)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_thread_task_idempotency_created
+          ON thread_task_idempotency (created_at);
+      `);
+    },
+  },
 ];
 
 const transportMigrations: Migration[] = [

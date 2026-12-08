@@ -33,6 +33,7 @@ import type {
   MessageReadError,
 } from "../transport/types.js";
 import { COMPACT_RECOVERY_REMINDER } from "../memory/inject.js";
+import { getPendingThreadCallbacks, getThreadTaskByThreadId } from "./thread-tasks.js";
 import { loadConfig } from "../config.js";
 import { SYSTEM_RULES } from "../system-rules.js";
 import { addCronJob, claimDueCronJobs, deleteCronJob, describeCronExpr } from "./cron.js";
@@ -1298,13 +1299,12 @@ describe("Pipeline runtime", () => {
     pipeline.stop();
   });
 
-  test("probes P2P thread_id and stops repeating the root quote on follow-ups", async () => {
+  test("uses P2P event thread_id and stops repeating the root quote on follow-ups", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "niubot-pipeline-p2p-thread-root-"));
     tempDirs.push(dir);
     const db = openTestDatabase(path.join(dir, "niubot.db"));
     const agent = new ReplyAgent("ok");
     const im = createImStub();
-    im.getMessageThreadId = async () => "omt_p2p";
     const pipeline = new Pipeline(
       db, im, agent, createBotIdentity(), dir, path.join(dir, "niubot.db"), 0, "codex",
     );
@@ -1326,6 +1326,7 @@ describe("Pipeline runtime", () => {
     const first = createMessage({
       contentText: "第一问",
       platformMsgId: "om-first",
+      threadId: "omt_p2p",
       parentPlatformMsgId: "om-root",
       rootId: "om-root",
     });
@@ -1343,6 +1344,7 @@ describe("Pipeline runtime", () => {
     const second = createMessage({
       contentText: "第二问",
       platformMsgId: "om-second",
+      threadId: "omt_p2p",
       parentPlatformMsgId: "om-root",
       rootId: "om-root",
     });
@@ -1371,6 +1373,7 @@ describe("Pipeline runtime", () => {
     const third = createMessage({
       contentText: "引用中间消息",
       platformMsgId: "om-third",
+      threadId: "omt_p2p",
       parentPlatformMsgId: "om-inner",
       rootId: "om-root",
     });
@@ -1384,10 +1387,11 @@ describe("Pipeline runtime", () => {
     expect(agent.sendMessageCalls[2]).toContain("<quoted");
     expect(agent.sendMessageCalls[2]).toContain("中间消息");
 
-    await (pipeline as any).archiveSession("c1", "c1");
+    await (pipeline as any).archiveSession("c1#omt_p2p", "c1");
     const fourth = createMessage({
       contentText: "新会话第一条",
       platformMsgId: "om-fourth",
+      threadId: "omt_p2p",
       parentPlatformMsgId: "om-root",
       rootId: "om-root",
     });
@@ -1400,6 +1404,37 @@ describe("Pipeline runtime", () => {
     await vi.waitFor(() => expect(agent.sendMessageCalls).toHaveLength(4));
     expect(agent.sendMessageCalls[3]).toContain("<quoted");
     expect(agent.sendMessageCalls[3]).toContain("线程根消息");
+
+    pipeline.stop();
+  });
+
+  test("does not probe P2P replies that lack event thread_id", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "niubot-pipeline-p2p-reply-probe-"));
+    tempDirs.push(dir);
+    const db = openTestDatabase(path.join(dir, "niubot.db"));
+    const agent = new ReplyAgent("ok");
+    const im = createImStub();
+    const probe = vi.fn(async () => "omt_should_not_be_used");
+    im.getMessageThreadId = probe;
+    const pipeline = new Pipeline(
+      db, im, agent, createBotIdentity(), dir, path.join(dir, "niubot.db"), 0, "codex",
+    );
+    await pipeline.start();
+
+    await (pipeline as any).handleInbound({
+      inboxId: 1,
+      claimToken: "token",
+      message: createMessage({
+        contentText: "普通引用回复",
+        platformMsgId: "om-p2p-reply",
+        parentPlatformMsgId: "om-parent",
+        rootId: "om-parent",
+      }),
+      replayed: false,
+    });
+    await vi.waitFor(() => expect(agent.sendMessageCalls).toHaveLength(1));
+    expect(probe).not.toHaveBeenCalled();
+    expect((pipeline as any).chatSessions.get("c1#omt_should_not_be_used")).toBeUndefined();
 
     pipeline.stop();
   });
@@ -1438,6 +1473,209 @@ describe("Pipeline runtime", () => {
     await vi.waitFor(() => expect(agent.sendMessageCalls).toHaveLength(1));
     expect(probe).not.toHaveBeenCalled();
 
+    pipeline.stop();
+  });
+
+  test("cleans up card and thread reply when spawn cannot resolve thread_id", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "niubot-pipeline-p2p-thread-spawn-fail-"));
+    tempDirs.push(dir);
+    const db = openTestDatabase(path.join(dir, "niubot.db"));
+    const agent = new ReplyAgent("ok");
+    const { im } = createRecordingImStub();
+    const deleteMessage = vi.fn(async () => {});
+    const updateCard = vi.fn(async () => {});
+    im.getMessageThreadId = async () => undefined;
+    im.deleteMessage = deleteMessage;
+    im.updateCard = updateCard;
+    const pipeline = new Pipeline(
+      db, im, agent, createBotIdentity(), dir, path.join(dir, "niubot.db"), 0, "codex",
+    );
+    await pipeline.start();
+    ensureChat(db, "feishu", "chat-open-id", "p2p", "Admin");
+    ensureUser(db, "feishu", "user-open-id", "admin", "platform");
+
+    const run = (pipeline as any).runtimeState.createRun({
+      chatId: "c1", triggerMessageIds: [], triggerPlatformMsgIds: [], mergedText: "spawn",
+    });
+    (pipeline as any).runtimeState.markRunStage(run.runId, "agent_running");
+    (pipeline as any).activeScheduleAgentCommands.set("c1", {
+      runId: run.runId,
+      userId: "u2",
+      chatType: "p2p",
+      userTurn: true,
+      triggerKind: "user",
+      token: "tok-fail",
+    });
+
+    await expect(pipeline.executeThreadSpawnCommand("c1", {
+      title: "失败任务",
+      objective: "失败目标",
+      prompt: "开始",
+    }, "tok-fail", { scopeKey: "c1" })).rejects.toThrow("thread_id");
+    expect(deleteMessage).toHaveBeenCalledTimes(2);
+    expect(pipeline.listThreadTasks("c1", { status: "all" }).output).toContain("No thread tasks");
+    pipeline.stop();
+  }, 10_000);
+
+  test("queues a single wake_parent callback and marks it delivered", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "niubot-pipeline-p2p-thread-callback-"));
+    tempDirs.push(dir);
+    const db = openTestDatabase(path.join(dir, "niubot.db"));
+    const agent = new ReplyAgent("ok");
+    const { im } = createRecordingImStub();
+    im.getMessageThreadId = async () => "omt_callback";
+    im.updateCard = async () => {};
+    im.deleteMessage = async () => {};
+    const pipeline = new Pipeline(
+      db, im, agent, createBotIdentity(), dir, path.join(dir, "niubot.db"), 0, "codex",
+    );
+    await pipeline.start();
+    ensureChat(db, "feishu", "chat-open-id", "p2p", "Admin");
+    ensureUser(db, "feishu", "user-open-id", "admin", "platform");
+
+    const run = (pipeline as any).runtimeState.createRun({
+      chatId: "c1", triggerMessageIds: [], triggerPlatformMsgIds: [], mergedText: "spawn",
+    });
+    (pipeline as any).runtimeState.markRunStage(run.runId, "agent_running");
+    (pipeline as any).activeScheduleAgentCommands.set("c1", {
+      runId: run.runId,
+      userId: "u2",
+      chatType: "p2p",
+      userTurn: true,
+      triggerKind: "user",
+      token: "tok-callback",
+    });
+    await pipeline.executeThreadSpawnCommand("c1", {
+      title: "回传测试",
+      objective: "回传目标",
+      prompt: "开始",
+      completionNotify: "wake_parent",
+    }, "tok-callback", { scopeKey: "c1" });
+
+    await vi.waitFor(() => expect(agent.sendMessageCalls.length).toBeGreaterThanOrEqual(2));
+    expect(agent.sendMessageCalls[1]).toContain("<thread-callback");
+    await vi.waitFor(() => expect(getPendingThreadCallbacks(db)).toHaveLength(0));
+    const task = getThreadTaskByThreadId(db, "c1", "omt_callback");
+    expect(task?.status).toBe("waiting_review");
+    pipeline.stop();
+  });
+
+  test("auto-continues a P2P thread task after progress", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "niubot-pipeline-p2p-thread-continue-"));
+    tempDirs.push(dir);
+    const db = openTestDatabase(path.join(dir, "niubot.db"));
+    const agent = new DeferredAgent();
+    const { im } = createRecordingImStub();
+    im.getMessageThreadId = async () => "omt_continue";
+    im.updateCard = async () => {};
+    im.deleteMessage = async () => {};
+    const pipeline = new Pipeline(
+      db, im, agent, createBotIdentity(), dir, path.join(dir, "niubot.db"), 0, "codex",
+    );
+    await pipeline.start();
+    ensureChat(db, "feishu", "chat-open-id", "p2p", "Admin");
+    ensureUser(db, "feishu", "user-open-id", "admin", "platform");
+
+    const run = (pipeline as any).runtimeState.createRun({
+      chatId: "c1", triggerMessageIds: [], triggerPlatformMsgIds: [], mergedText: "spawn",
+    });
+    (pipeline as any).runtimeState.markRunStage(run.runId, "agent_running");
+    (pipeline as any).activeScheduleAgentCommands.set("c1", {
+      runId: run.runId,
+      userId: "u2",
+      chatType: "p2p",
+      userTurn: true,
+      triggerKind: "user",
+      token: "tok-spawn",
+    });
+    await pipeline.executeThreadSpawnCommand("c1", {
+      title: "自动续跑",
+      objective: "持续执行",
+      prompt: "开始",
+      autoContinue: true,
+    }, "tok-spawn", { scopeKey: "c1" });
+
+    await vi.waitFor(() => expect(agent.sendMessageCalls).toHaveLength(1));
+    const task = getThreadTaskByThreadId(db, "c1", "omt_continue");
+    expect(task?.status).toBe("running");
+    const childScope = "c1#omt_continue";
+    const childToken = (pipeline as any).chatScheduleTokens.get(childScope);
+    await pipeline.executeThreadProgressCommand("c1", "完成第一步", "进行中", childToken, {
+      scopeKey: childScope,
+      threadTaskId: task!.id,
+    });
+
+    agent.resolveNext();
+    await vi.waitFor(() => expect(agent.sendMessageCalls).toHaveLength(2));
+    expect(agent.sendMessageCalls[1]).toContain("<thread-task-state>");
+    expect(agent.sendMessageCalls[1]).toContain("phase_turn: 2");
+    agent.resolveNext();
+    await vi.waitFor(() => expect(getThreadTaskByThreadId(db, "c1", "omt_continue")?.status).toBe("waiting_review"));
+    pipeline.stop();
+  });
+
+  test("spawns, wakes, and cancels a P2P thread task", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "niubot-pipeline-p2p-thread-task-"));
+    tempDirs.push(dir);
+    const db = openTestDatabase(path.join(dir, "niubot.db"));
+    const agent = new ReplyAgent("done");
+    const { im, sentCards } = createRecordingImStub();
+    const updateCard = vi.fn(async () => {});
+    const deleteMessage = vi.fn(async () => {});
+    im.updateCard = updateCard;
+    im.deleteMessage = deleteMessage;
+    im.getMessageThreadId = async () => "omt_task";
+    const pipeline = new Pipeline(
+      db, im, agent, createBotIdentity(), dir, path.join(dir, "niubot.db"), 0, "codex",
+    );
+    await pipeline.start();
+    ensureChat(db, "feishu", "chat-open-id", "p2p", "Admin");
+    ensureUser(db, "feishu", "user-open-id", "admin", "platform");
+
+    const startTurn = (token: string) => {
+      const run = (pipeline as any).runtimeState.createRun({
+        chatId: "c1", triggerMessageIds: [], triggerPlatformMsgIds: [], mergedText: "thread command",
+      });
+      (pipeline as any).runtimeState.markRunStage(run.runId, "agent_running");
+      (pipeline as any).activeScheduleAgentCommands.set("c1", {
+        runId: run.runId,
+        userId: "u2",
+        chatType: "p2p",
+        userTurn: true,
+        triggerKind: "user",
+        token,
+      });
+    };
+
+    startTurn("tok-1");
+    const spawned = await pipeline.executeThreadSpawnCommand("c1", {
+      title: "工具指标调研",
+      objective: "梳理指标口径",
+      prompt: "开始调研",
+    }, "tok-1", { scopeKey: "c1" });
+    expect(spawned.output).toContain("工具指标调研");
+    expect(sentCards.length).toBeGreaterThan(0);
+
+    await vi.waitFor(() => expect(agent.sendMessageCalls).toHaveLength(1));
+    expect(agent.sendMessageCalls[0]).toContain("<thread-task-state>");
+    const task = getThreadTaskByThreadId(db, "c1", "omt_task");
+    expect(task?.status).toBe("waiting_review");
+    expect(updateCard).toHaveBeenCalled();
+
+    startTurn("tok-2");
+    await pipeline.executeThreadWakeCommand("c1", task!.id, {
+      prompt: "继续完成指标口径",
+    }, "tok-2", { scopeKey: "c1" });
+    await vi.waitFor(() => expect(agent.sendMessageCalls).toHaveLength(2));
+    expect(agent.sendMessageCalls[1]).toContain("继续完成指标口径");
+    await vi.waitFor(() => expect(getThreadTaskByThreadId(db, "c1", "omt_task")?.status).toBe("waiting_review"));
+
+    startTurn("tok-3");
+    await pipeline.executeThreadCancelCommand("c1", {
+      ref: task!.id,
+      reason: "测试取消",
+    }, "tok-3", { scopeKey: "c1" });
+    expect(getThreadTaskByThreadId(db, "c1", "omt_task")?.status).toBe("cancelled");
     pipeline.stop();
   });
 

@@ -47,6 +47,13 @@ export function shouldStrictTopicReply(meta: Pick<ChatMetadata, "chatMode" | "gr
   return meta.chatMode === "group" && meta.groupMessageType === "thread";
 }
 
+/** 单聊折叠 Thread 是否按独立作用域运行；受总开关与 P2P 专用开关控制。 */
+export function isP2PThreadIsolationEnabled(): boolean {
+  if (process.env.NIUBOT_TOPIC_ISOLATION === "0") return false;
+  if (process.env.NIUBOT_P2P_THREAD_ISOLATION === "0") return false;
+  return true;
+}
+
 export function resolveSessionScope(input: {
   chatId: string;
   platformChatId: string;
@@ -55,17 +62,22 @@ export function resolveSessionScope(input: {
   groupMessageType?: string | null;
   threadId?: string;
 }): SessionScope {
-  const isolated = input.chatType === "group"
+  const groupThreadIsolated = input.chatType === "group"
     && shouldIsolateChat({
       chatMode: input.chatMode ?? undefined,
       groupMessageType: input.groupMessageType ?? undefined,
     })
     && Boolean(input.threadId);
-  const strict = input.chatType === "group"
-    && shouldStrictTopicReply({
-      chatMode: input.chatMode ?? undefined,
-      groupMessageType: input.groupMessageType ?? undefined,
-    });
+  const p2pThreadIsolated = input.chatType === "p2p"
+    && isP2PThreadIsolationEnabled()
+    && Boolean(input.threadId);
+  const isolated = groupThreadIsolated || p2pThreadIsolated;
+  const strict = p2pThreadIsolated
+    || (input.chatType === "group"
+      && shouldStrictTopicReply({
+        chatMode: input.chatMode ?? undefined,
+        groupMessageType: input.groupMessageType ?? undefined,
+      }));
   return {
     chatId: input.chatId,
     platformChatId: input.platformChatId,
@@ -87,6 +99,6 @@ export function scopeForMessage(
     threadId: parsed.threadId,
     scopeKey,
     isolated: Boolean(parsed.threadId),
-    strict: false,
+    strict: Boolean(parsed.threadId),
   };
 }

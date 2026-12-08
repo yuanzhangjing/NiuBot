@@ -118,6 +118,10 @@ export interface TransportClient {
     options?: DeliveryOptions,
   ): Promise<string>;
   editMessage(msgId: string, text: string, options?: DeliveryOptions): Promise<void>;
+  /** Update an existing interactive card in place. */
+  updateCard?(msgId: string, header: string, content: string, options?: DeliveryOptions): Promise<void>;
+  /** Delete a bot-sent message (used to clean up failed spawn artifacts). */
+  deleteMessage?(msgId: string, options?: DeliveryOptions): Promise<void>;
   addReaction(chatId: string, msgId: string, emoji: string, options?: DeliveryOptions): Promise<void>;
   removeReaction(chatId: string, msgId: string, emoji: string, options?: DeliveryOptions): Promise<void>;
   sendFile(chatId: string, filePath: string, fileName?: string, options?: DeliveryOptions): Promise<string>;

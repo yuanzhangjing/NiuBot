@@ -433,6 +433,21 @@ export class FeishuAdapter implements PlatformAdapter {
     });
   }
 
+  async updateCard(msgId: string, header: string, content: string): Promise<void> {
+    await this.client.im.message.patch({
+      path: { message_id: msgId },
+      data: {
+        content: buildCardJSON(header, content),
+      },
+    });
+  }
+
+  async deleteMessage(msgId: string): Promise<void> {
+    await this.client.im.message.delete({
+      path: { message_id: msgId },
+    });
+  }
+
   async addReaction(chatId: string, msgId: string, emoji: string): Promise<void> {
     const startedAt = Date.now();
     try {

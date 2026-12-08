@@ -166,3 +166,79 @@ test("/timezone lets the agent apply a resolved zone", async () => {
   expect(switched.statusCode).toBe(200);
   expect(JSON.parse(switched.body)).toEqual({ timezone: "America/Los_Angeles" });
 });
+
+test("/thread/* 把子任务命令转交给 Pipeline 并校验必填字段", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "niubot-thread-api-"));
+  tempDirs.push(root);
+  const endpoint = resolveBotEndpoint(root, "test-bot");
+  const executeThreadSpawnCommand = vi.fn(async () => ({ output: "spawned" }));
+  const executeThreadReportCommand = vi.fn(async () => ({ output: "reported" }));
+  const handler: ApiHandler = {
+    sendMessage: async () => {}, sendCard: async () => {}, sendFile: async () => {},
+    resolveChatPlatformId: () => undefined, getDefaultPlatformChatId: () => undefined,
+    executeThreadSpawnCommand,
+    executeThreadReportCommand,
+  };
+  const server = new ApiServer(endpoint, handler);
+  servers.push(server);
+  await server.start();
+
+  const spawn = await localApiRequest(endpoint, "/thread/spawn", {
+    method: "POST",
+    body: {
+      chat_id: "c1",
+      title: "调研",
+      objective: "梳理指标",
+      prompt: "开始",
+      batch_id: "b_1",
+      batch_expected: 2,
+      notify: "wake_parent",
+      auto_continue: true,
+      schedule_token: "tok",
+      thread_task_id: "tt_parent",
+    },
+  });
+  expect(spawn.statusCode).toBe(200);
+  expect(executeThreadSpawnCommand).toHaveBeenCalledWith("c1", {
+    title: "调研",
+    objective: "梳理指标",
+    prompt: "开始",
+    workspaceTask: undefined,
+    batchId: "b_1",
+    batchExpectedCount: 2,
+    batchTitle: undefined,
+    batchMode: undefined,
+    batchTimeoutMs: undefined,
+    completionNotify: "wake_parent",
+    autoContinue: true,
+    maxTurns: undefined,
+    idempotencyKey: undefined,
+  }, "tok", { scopeKey: undefined, threadId: undefined, threadTaskId: "tt_parent" });
+
+  const report = await localApiRequest(endpoint, "/thread/report", {
+    method: "POST",
+    body: {
+      chat_id: "c1",
+      status: "waiting_review",
+      summary: "完成",
+      thread_task_id: "tt_1",
+      scope_key: "c1#omt_1",
+      schedule_token: "tok",
+    },
+  });
+  expect(report.statusCode).toBe(200);
+  expect(executeThreadReportCommand).toHaveBeenCalledWith(
+    "c1",
+    "waiting_review",
+    "完成",
+    undefined,
+    "tok",
+    { scopeKey: "c1#omt_1", threadId: undefined, threadTaskId: "tt_1", idempotencyKey: undefined },
+  );
+
+  const invalid = await localApiRequest(endpoint, "/thread/report", {
+    method: "POST",
+    body: { chat_id: "c1", status: "running", summary: "x" },
+  });
+  expect(invalid.statusCode).toBe(400);
+});
