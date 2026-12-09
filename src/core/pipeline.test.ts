@@ -1664,7 +1664,7 @@ describe("Pipeline runtime", () => {
     tempDirs.push(dir);
     const db = openTestDatabase(path.join(dir, "niubot.db"));
     const agent = new ReplyAgent("done");
-    const { im, sentCards } = createRecordingImStub();
+    const { im, sentCards, sentReplies } = createRecordingImStub();
     const updateCard = vi.fn(async () => {});
     const deleteMessage = vi.fn(async () => {});
     im.updateCard = updateCard;
@@ -1700,17 +1700,21 @@ describe("Pipeline runtime", () => {
     }, "tok-1", { scopeKey: "c1" });
     expect(spawned.output).toContain("工具指标调研");
     expect(sentCards.length).toBeGreaterThan(0);
+    // The dispatched prompt must be visible inside the Thread, not only in the child session.
+    expect(sentReplies.some((reply) => reply.text.includes("本轮指令") && reply.text.includes("开始调研"))).toBe(true);
 
     await vi.waitFor(() => expect(agent.sendMessageCalls).toHaveLength(1));
     expect(agent.sendMessageCalls[0]).toContain("<thread-task-state>");
     const task = getThreadTaskByThreadId(db, "c1", "omt_task");
     expect(task?.status).toBe("waiting_review");
     expect(updateCard).toHaveBeenCalled();
+    expect(updateCard.mock.calls.some((call: any[]) => String(call[2]).includes("本轮指令"))).toBe(true);
 
     startTurn("tok-2");
     await pipeline.executeThreadWakeCommand("c1", task!.id, {
       prompt: "继续完成指标口径",
     }, "tok-2", { scopeKey: "c1" });
+    expect(sentReplies.some((reply) => reply.text.includes("本轮指令") && reply.text.includes("继续完成指标口径"))).toBe(true);
     await vi.waitFor(() => expect(agent.sendMessageCalls).toHaveLength(2));
     expect(agent.sendMessageCalls[1]).toContain("继续完成指标口径");
     await vi.waitFor(() => expect(getThreadTaskByThreadId(db, "c1", "omt_task")?.status).toBe("waiting_review"));

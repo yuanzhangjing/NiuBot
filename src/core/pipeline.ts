@@ -4246,11 +4246,12 @@ export class Pipeline {
       if (!completed) throw new Error("任务创建状态已变化，无法完成 spawn");
 
       await this.updateThreadTaskCard(task.id);
+      const promptMsgId = await this.sendThreadPromptNotice(platformChatId, task.id, initialPrompt, initReplyMsgId);
       this.queue.push({
         chatId,
         scopeKey: childScopeKey,
         threadId,
-        replyToMsgId: initReplyMsgId,
+        replyToMsgId: promptMsgId ?? initReplyMsgId,
         text: initialPrompt,
         timestamp: Date.now(),
         strict: true,
@@ -4334,9 +4335,14 @@ export class Pipeline {
         batchCallbackMode: options.batchMode ?? "wake_on_all_done",
       });
     }
+    // Re-waking a task that used to report through a batch should not silently downgrade to a
+    // card-only update: the closed batch can no longer deliver, and the user expects a mainline ack.
+    const fallbackNotify: ThreadTaskCompletionNotify = task.completionNotify === "card_only"
+      ? "card_only"
+      : "wake_parent";
     const completionNotify = nextBatchId
       ? "defer_to_batch"
-      : (options.completionNotify ?? "card_only");
+      : (options.completionNotify ?? fallbackNotify);
     if (nextBatchId !== (task.batchId ?? null) || task.completionNotify !== completionNotify) {
       setThreadTaskBatch(this.db, task.id, nextBatchId, completionNotify);
     }
@@ -4346,12 +4352,16 @@ export class Pipeline {
       || (task.totalTurnCount === 0 ? task.initialPrompt : (task.latestPrompt || "继续推进当前子任务；完成或需要 Review 时调用 nbt thread report。"));
     this.cancelThreadCallbacks(task.parentScopeKey, task.id, task.batchId);
     resetThreadTaskPhase(this.db, task.id, explicitPrompt);
+    const wakeAnchor = task.latestMsgId ?? task.initReplyMsgId;
+    const promptMsgId = wakeAnchor
+      ? await this.sendThreadPromptNotice(task.chatPlatformId, task.id, prompt, wakeAnchor)
+      : undefined;
     await this.updateThreadTaskCard(task.id);
     this.queue.push({
       chatId,
       scopeKey: task.childScopeKey,
       threadId: task.threadId,
-      replyToMsgId: task.latestMsgId ?? task.initReplyMsgId ?? undefined,
+      replyToMsgId: promptMsgId ?? wakeAnchor ?? undefined,
       text: prompt,
       timestamp: Date.now(),
       strict: true,
@@ -4582,15 +4592,44 @@ export class Pipeline {
     }
   }
 
+  /** Post the dispatched instruction into the Thread so the prompt is visible next to its result. */
+  private async sendThreadPromptNotice(
+    platformChatId: string,
+    taskId: string,
+    prompt: string,
+    anchorMsgId: string,
+  ): Promise<string | undefined> {
+    const text = prompt.trim();
+    if (!text) return undefined;
+    const body = text.length > 1500 ? `${text.slice(0, 1500)}…` : text;
+    try {
+      const msgId = await this.transport.sendReply(
+        platformChatId,
+        `📋 本轮指令\n\n${body}`,
+        anchorMsgId,
+        { replyInThread: true },
+      );
+      if (msgId) updateThreadTaskSpawnHandles(this.db, taskId, { latestMsgId: msgId });
+      return msgId || undefined;
+    } catch (error) {
+      this.log.warn("thread prompt notice failed", { taskId, error: String(error) });
+      return undefined;
+    }
+  }
+
   private buildThreadTaskCard(task: ThreadTaskRow): { header: string; content: string } {
     const status = threadTaskStatusLabel(task.status);
     const link = task.threadId ? threadTaskUrl(task.chatPlatformId, task.threadId) : "创建中…";
+    const currentPrompt = (task.latestPrompt || task.initialPrompt || "").trim();
+    const prompt = currentPrompt
+      ? `\n**本轮指令：** ${currentPrompt.length > 240 ? `${currentPrompt.slice(0, 240)}…` : currentPrompt}`
+      : "";
     const progress = task.progressStatus ? `\n**进展：** ${task.progressStatus}` : "";
     const summary = task.lastSummary ? `\n**最近结论：** ${task.lastSummary}` : "";
     const review = task.reviewItems ? `\n**待拍板：** ${task.reviewItems}` : "";
     return {
       header: `🧵 ${status} · ${task.title}`,
-      content: `**目标：** ${task.objective}\n\n**任务 ID：** ${task.id}\n**Thread：** ${link}${progress}${summary}${review}`,
+      content: `**目标：** ${task.objective}${prompt}\n\n**任务 ID：** ${task.id}\n**Thread：** ${link}${progress}${summary}${review}`,
     };
   }
 
