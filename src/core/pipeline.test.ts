@@ -1728,6 +1728,55 @@ describe("Pipeline runtime", () => {
     pipeline.stop();
   });
 
+  test("keeps wake_parent notify when re-waking a task that reported through a batch", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "niubot-pipeline-p2p-thread-notify-"));
+    tempDirs.push(dir);
+    const db = openTestDatabase(path.join(dir, "niubot.db"));
+    const agent = new ReplyAgent("done");
+    const { im } = createRecordingImStub();
+    im.getMessageThreadId = async () => "omt_notify";
+    im.updateCard = async () => {};
+    im.deleteMessage = async () => {};
+    const pipeline = new Pipeline(
+      db, im, agent, createBotIdentity(), dir, path.join(dir, "niubot.db"), 0, "codex",
+    );
+    await pipeline.start();
+    ensureChat(db, "feishu", "chat-open-id", "p2p", "Admin");
+    ensureUser(db, "feishu", "user-open-id", "admin", "platform");
+
+    const startTurn = (token: string) => {
+      const run = (pipeline as any).runtimeState.createRun({
+        chatId: "c1", triggerMessageIds: [], triggerPlatformMsgIds: [], mergedText: "thread command",
+      });
+      (pipeline as any).runtimeState.markRunStage(run.runId, "agent_running");
+      (pipeline as any).activeScheduleAgentCommands.set("c1", {
+        runId: run.runId,
+        userId: "u2",
+        chatType: "p2p",
+        userTurn: true,
+        triggerKind: "user",
+        token,
+      });
+    };
+
+    startTurn("tok-1");
+    await pipeline.executeThreadSpawnCommand("c1", {
+      title: "通知保留",
+      objective: "验证 wake 不会把 wake_parent 降级成 card_only",
+      prompt: "开始",
+      completionNotify: "wake_parent",
+    }, "tok-1", { scopeKey: "c1" });
+    expect(getThreadTaskByThreadId(db, "c1", "omt_notify")?.completionNotify).toBe("wake_parent");
+    await vi.waitFor(() => expect(getThreadTaskByThreadId(db, "c1", "omt_notify")?.status).toBe("waiting_review"));
+
+    startTurn("tok-2");
+    await pipeline.executeThreadWakeCommand("c1", "omt_notify", {
+      prompt: "再跑一次",
+    }, "tok-2", { scopeKey: "c1" });
+    expect(getThreadTaskByThreadId(db, "c1", "omt_notify")?.completionNotify).toBe("wake_parent");
+    pipeline.stop();
+  });
+
   test("wakes a topic follow-up while the first @ is still buffering", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "niubot-pipeline-topic-followup-buffer-"));
     tempDirs.push(dir);
