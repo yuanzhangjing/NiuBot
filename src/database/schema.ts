@@ -1110,6 +1110,18 @@ const migrations: Migration[] = [
       }
     },
   },
+  {
+    version: 44,
+    description: "Bound thread callback delivery attempts",
+    up: (db) => {
+      const hasCallbacks = !!db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'thread_task_callbacks'",
+      ).get();
+      if (hasCallbacks) {
+        addColumnIfMissing(db, "thread_task_callbacks", "attempts", "INTEGER NOT NULL DEFAULT 0");
+      }
+    },
+  },
 ];
 
 const transportMigrations: Migration[] = [

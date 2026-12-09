@@ -88,6 +88,8 @@ export interface ThreadTaskCallbackRow {
   dedupKey: string;
   payload: string;
   status: "pending" | "delivered" | "cancelled";
+  /** 已尝试投递次数；超过上限的回调直接取消，避免主线无限重跑同一回执 */
+  attempts: number;
   createdAt: string;
   deliveredAt: string | null;
 }
@@ -194,6 +196,7 @@ const CALLBACK_COLUMNS = `
   dedup_key AS dedupKey,
   payload,
   status,
+  attempts,
   created_at AS createdAt,
   delivered_at AS deliveredAt
 `;
@@ -322,7 +325,8 @@ export function listThreadTasks(
     params.push(options.batchId);
   }
   if (options.status === "active") {
-    clauses.push("status IN ('spawning','queued','running','blocked')");
+    // 待 Review 也是「未终结」，默认列表必须能看见，否则用户/Agent 会以为任务消失了
+    clauses.push("status IN ('spawning','queued','running','waiting_review','blocked')");
   } else if (options.status === "waiting_review") {
     clauses.push("status = 'waiting_review'");
   }
@@ -428,7 +432,11 @@ export function reserveThreadTaskSpawn(
     }
     const taskId = createThreadId("tt");
     const batch = ensureBatch(db, input);
-    const completionNotify = batch ? "defer_to_batch" : (input.completionNotify ?? "card_only");
+    // 只有仍在 open 的批次才能代表这批任务回执；已通知/已取消的批次再并入任务时
+    // 必须自己叫醒主线，否则这条任务的结果永远不会回到主线。
+    const completionNotify = batch?.status === "open"
+      ? "defer_to_batch"
+      : (input.completionNotify ?? (batch ? "wake_parent" : "card_only"));
     db.prepare(`
       INSERT INTO thread_tasks
         (id, parent_chat_id, parent_scope_key, chat_platform_id, spawn_idempotency_key,
@@ -731,7 +739,7 @@ export function buildThreadTaskRulesPrompt(): string {
 这是一个单聊折叠子话题。所有过程细节和产物直接输出在本 Thread 内，禁止调用 nbt send 往主线刷屏。
 还能自主推进时，调用 nbt thread progress --step "..." 记录进展；本轮结束后会自动续跑。
 到达需要用户 Review 的检查点、全部完成或不可自解阻断时，先输出完整结论，再调用 nbt thread report --status waiting_review|done|blocked --summary "..."。
-禁止在本 Thread 内调用 nbt thread spawn。
+禁止在本 Thread 内调用 nbt thread spawn；也不要开 nbt goal，用 progress/report 表达进展与结论。
 </thread-task-rules>`;
 }
 
@@ -751,14 +759,18 @@ review_items: ${task.reviewItems || "(none)"}
 export function buildThreadBatchCallbackPrompt(
   batch: ThreadTaskBatchRow,
   tasks: ThreadTaskRow[],
+  reason: "all_converged" | "timeout" | "incomplete" = "all_converged",
 ): string {
   const lines = tasks.map((task) => {
     const link = task.threadId ? threadTaskUrl(task.chatPlatformId, task.threadId) : "(thread unavailable)";
     return `- [${task.id}] ${task.title} | status=${task.status} | turns=${task.totalTurnCount} | link=${link}\n  summary: ${task.lastSummary || "(none)"}\n  review_items: ${task.reviewItems || "(none)"}`;
   }).join("\n");
-  return `<thread-batch-callback batch_id="${batch.id}" title="${batch.title}" reason="all_converged">
+  const missing = reason === "incomplete"
+    ? `\n注意：该批次预期 ${batch.expectedCount} 个任务，实际只创建了 ${batch.spawnedCount} 个，缺失的任务不会再自动出现；只汇总已创建的任务，并提示用户需要补齐还是接受当前结果。`
+    : "";
+  return `<thread-batch-callback batch_id="${batch.id}" title="${batch.title}" reason="${reason}">
 以下并发子任务已全部到达检查点或终态。请向用户输出 1 条简洁的汇总清单（附各 Thread 直达链接与待拍板选项）。
-规则：凡处于 waiting_review 的任务，严禁未经用户回复擅自调用 nbt thread wake。
+规则：凡处于 waiting_review 的任务，严禁未经用户回复擅自调用 nbt thread wake。${missing}
 ${lines}
 </thread-batch-callback>`;
 }
@@ -814,6 +826,36 @@ export function markThreadTaskCallbackDelivered(db: Database.Database, callbackI
   `).run(callbackId);
 }
 
+export type ThreadCallbackClaim =
+  | { ok: true; attempts: number }
+  | { ok: false; reason: "not_pending" | "attempts_exhausted" };
+
+/**
+ * 认领一次投递尝试。回执只有真正发出去才会标记 delivered，发送失败时它会一直是 pending，
+ * 维护器会重投；没有次数上限就会每 30 秒重跑一次主线回合，这里用次数封顶。
+ */
+export function beginThreadCallbackDelivery(
+  db: Database.Database,
+  callbackId: string,
+  maxAttempts = 3,
+): ThreadCallbackClaim {
+  const claimed = db.prepare(`
+    UPDATE thread_task_callbacks
+    SET attempts = attempts + 1
+    WHERE id = ? AND status = 'pending'
+  `).run(callbackId);
+  if (claimed.changes !== 1) return { ok: false, reason: "not_pending" };
+  const row = db.prepare("SELECT attempts FROM thread_task_callbacks WHERE id = ?")
+    .get(callbackId) as { attempts: number } | undefined;
+  const attempts = row?.attempts ?? 0;
+  if (attempts > maxAttempts) {
+    db.prepare("UPDATE thread_task_callbacks SET status = 'cancelled' WHERE id = ? AND status = 'pending'")
+      .run(callbackId);
+    return { ok: false, reason: "attempts_exhausted" };
+  }
+  return { ok: true, attempts };
+}
+
 export function cancelThreadTaskCallback(db: Database.Database, callbackId: string): void {
   db.prepare("UPDATE thread_task_callbacks SET status = 'cancelled' WHERE id = ? AND status = 'pending'")
     .run(callbackId);
@@ -849,8 +891,9 @@ export function cancelPendingCallbacksForBatch(db: Database.Database, batchId: s
 export function tryCreateThreadBatchCallback(
   db: Database.Database,
   batchId: string,
-  options: { reason?: "all_converged" | "timeout" } = {},
+  options: { reason?: "all_converged" | "timeout" | "incomplete" } = {},
 ): ThreadTaskCallbackRow | undefined {
+  const reason = options.reason ?? "all_converged";
   const tx = db.transaction((): ThreadTaskCallbackRow | undefined => {
     const batch = getThreadTaskBatch(db, batchId);
     if (!batch || batch.status !== "open") return undefined;
@@ -863,8 +906,11 @@ export function tryCreateThreadBatchCallback(
       return undefined;
     }
     const running = tasks.some((task) => task.status === "spawning" || task.status === "queued" || task.status === "running");
-    const converged = options.reason === "timeout"
-      || (!running && batch.spawnedCount >= batch.expectedCount);
+    // incomplete：预期数比实际创建数多，且已创建的任务都已收敛；剩下的任务不会再自动出现。
+    const converged = reason === "timeout"
+      || (reason === "incomplete"
+        ? !running && batch.spawnedCount < batch.expectedCount
+        : !running && batch.spawnedCount >= batch.expectedCount);
     if (!converged) return undefined;
     if (batch.batchCallbackMode === "card_only") {
       db.prepare("UPDATE thread_task_batches SET status = 'notified', notified_at = datetime('now'), updated_at = datetime('now') WHERE id = ?")
@@ -877,7 +923,7 @@ export function tryCreateThreadBatchCallback(
       WHERE id = ? AND status = 'open'
     `).run(batchId);
     if (changed.changes !== 1) return undefined;
-    const payload = buildThreadBatchCallbackPrompt(batch, tasks);
+    const payload = buildThreadBatchCallbackPrompt(batch, tasks, reason);
     return createThreadTaskCallback(db, {
       parentChatId: batch.parentChatId,
       parentScopeKey: batch.parentScopeKey,
@@ -910,6 +956,15 @@ export function getExpiredOpenBatches(db: Database.Database): ThreadTaskBatchRow
   const rows = db.prepare(`
     SELECT ${BATCH_COLUMNS} FROM thread_task_batches
     WHERE status = 'open' AND timeout_at IS NOT NULL AND timeout_at <= datetime('now')
+  `).all() as any[];
+  return rows.map((row) => rowToBatch(row)!).filter(Boolean);
+}
+
+export function listOpenThreadTaskBatches(db: Database.Database): ThreadTaskBatchRow[] {
+  const rows = db.prepare(`
+    SELECT ${BATCH_COLUMNS} FROM thread_task_batches
+    WHERE status = 'open'
+    ORDER BY created_at ASC
   `).all() as any[];
   return rows.map((row) => rowToBatch(row)!).filter(Boolean);
 }

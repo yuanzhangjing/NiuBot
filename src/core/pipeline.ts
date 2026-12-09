@@ -37,6 +37,7 @@ import {
 } from "./session-scope.js";
 import {
   setThreadTaskBatch,
+  beginThreadCallbackDelivery,
   buildThreadTaskRulesPrompt,
   buildThreadTaskStatePrompt,
   cancelPendingCallbacksForBatch,
@@ -58,6 +59,7 @@ import {
   getThreadTaskById,
   getThreadTaskByScope,
   getThreadTaskByThreadId,
+  listOpenThreadTaskBatches,
   listSpawningThreadTasks,
   listThreadTasks as listPersistedThreadTasks,
   markThreadTaskCallbackDelivered,
@@ -4684,6 +4686,18 @@ export class Pipeline {
   }
 
   private enqueueThreadCallback(callback: ThreadTaskCallbackRow): void {
+    // 回执只有发送成功才会标记 delivered；失败后维护器会重投，这里封顶避免无限重跑回合。
+    const claim = beginThreadCallbackDelivery(this.db, callback.id);
+    if (!claim.ok) {
+      if (claim.reason === "attempts_exhausted") {
+        this.log.warn("thread callback delivery abandoned after retries", {
+          callbackId: callback.id,
+          kind: callback.kind,
+          sourceId: callback.sourceId,
+        });
+      }
+      return;
+    }
     this.queue.push({
       chatId: callback.parentChatId,
       scopeKey: callback.parentScopeKey,
@@ -4849,6 +4863,22 @@ export class Pipeline {
     for (const batch of getExpiredOpenBatches(this.db)) {
       const callback = tryCreateThreadBatchCallback(this.db, batch.id, { reason: "timeout" });
       if (callback) this.enqueueThreadCallback(callback);
+    }
+    // 批次预期数大于实际创建数时永远不会收敛（spawn 只能发生在用户回合，主线空闲后
+    // 缺失的任务不会再出现）。已创建任务全部收敛且主线空闲时补一条回执，避免静默悬挂。
+    for (const batch of listOpenThreadTaskBatches(this.db)) {
+      if (batch.spawnedCount >= batch.expectedCount) continue;
+      if (this.queue.isBusy(batch.parentScopeKey) || this.queue.pendingCount(batch.parentScopeKey) > 0) continue;
+      if (this.runtimeState.getActiveRunForScope(batch.parentScopeKey)) continue;
+      const callback = tryCreateThreadBatchCallback(this.db, batch.id, { reason: "incomplete" });
+      if (callback) {
+        this.log.warn("thread batch converged below expected count", {
+          batchId: batch.id,
+          expected: batch.expectedCount,
+          spawned: batch.spawnedCount,
+        });
+        this.enqueueThreadCallback(callback);
+      }
     }
     this.replayPendingThreadCallbacks();
     cleanupThreadIdempotency(this.db);
@@ -7343,6 +7373,8 @@ export class Pipeline {
         if (isLoopTurn && activeLoopJob && !loopSettled) {
           settleLoop({ success: true, cancelled: true });
         }
+        // Goal 回合自己交付，本回合不再走普通发送；子任务按「无进展上报」结算，不算失败。
+        threadTaskOutcome = "ok";
         await this.runGoalLoop(chatId, scopeKey, startedGoal, runId, signal, agentResult);
         return;
       }
