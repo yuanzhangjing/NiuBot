@@ -174,7 +174,9 @@ describe("thread tasks", () => {
     expect(getThreadTaskById(db, task.id)?.status).toBe("blocked");
     expect(normalizeWorkspaceTaskName("agent-metrics")).toBe("agent-metrics");
     expect(() => normalizeWorkspaceTaskName("../escape")).toThrow();
-    expect(resolveWorkspaceTaskPath("/workspace", "agent-metrics")).toBe("/workspace/tasks/agent-metrics");
+    expect(resolveWorkspaceTaskPath("/workspace", "agent-metrics"))
+      .toBe(path.resolve("/workspace", "tasks", "agent-metrics"));
+    expect(() => resolveWorkspaceTaskPath("/workspace", "../escape")).toThrow();
   });
 
   test("lists waiting-review tasks as active", () => {
